@@ -256,7 +256,7 @@ withdrawal_denomination_sats = 100000000
         assert_eq!(config.bitcoin().client().url(), "http://127.0.0.1:18443");
         assert_eq!(config.bitcoin_observer().poll_interval_s(), 4);
         assert_eq!(config.bitcoin_observer().blocks_per_batch(), 8);
-        assert_eq!(config.bitcoin_observer().reorg_safe_depth(), 16);
+        assert_eq!(config.bitcoin_observer().reorg_safe_depth().get(), 16);
         assert_eq!(config.server().host(), "127.0.0.1");
         assert_eq!(config.server().port(), 8080);
         assert_eq!(

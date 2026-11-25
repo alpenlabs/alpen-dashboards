@@ -105,8 +105,20 @@ impl BitcoinObserverConfig {
         self.blocks_per_batch.get()
     }
 
-    pub fn reorg_safe_depth(&self) -> u32 {
-        self.reorg_safe_depth.get()
+    pub fn reorg_safe_depth(&self) -> NonZeroU32 {
+        self.reorg_safe_depth
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn with_blocks_per_batch(mut self, blocks_per_batch: NonZeroU32) -> Self {
+        self.blocks_per_batch = blocks_per_batch;
+        self
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn with_reorg_safe_depth(mut self, reorg_safe_depth: NonZeroU32) -> Self {
+        self.reorg_safe_depth = reorg_safe_depth;
+        self
     }
 }
 
@@ -209,7 +221,7 @@ password_env = "DASHBOARD_BITCOIN_PASSWORD"
         let config: BitcoinObserverConfig = toml::from_str("").expect("observer defaults");
         assert_eq!(config.poll_interval_s(), 10);
         assert_eq!(config.blocks_per_batch(), 64);
-        assert_eq!(config.reorg_safe_depth(), 6);
+        assert_eq!(config.reorg_safe_depth().get(), 6);
     }
 
     #[test]

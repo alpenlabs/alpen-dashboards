@@ -199,11 +199,7 @@ impl WithdrawalIndexerDb for WithdrawalIndexerDbSled {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs,
-        path::PathBuf,
-        time::{SystemTime, UNIX_EPOCH},
-    };
+    use std::fs;
 
     use super::*;
     use crate::{
@@ -214,20 +210,9 @@ mod tests {
                 assert_withdrawal_event_replay_is_idempotent, make_withdrawal_request,
             },
         },
+        test_utils::make_unique_db_path,
         withdrawal_indexer::TASK_NAME,
     };
-
-    fn make_unique_db_path(test_name: &str) -> PathBuf {
-        let now_nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("current time must be >= UNIX_EPOCH")
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "withdrawal_index_db_{test_name}_{}_{}",
-            std::process::id(),
-            now_nanos
-        ))
-    }
 
     #[test]
     fn withdrawal_index_db_returns_inserted_events_and_state_sled() {
@@ -253,7 +238,7 @@ mod tests {
 
     #[test]
     fn rows_persist_across_reopen() {
-        let path = make_unique_db_path("reopen");
+        let path = make_unique_db_path("withdrawal_index_db_reopen");
         let req = make_withdrawal_request(1);
         let state = DbIndexerState::new(12345);
 
