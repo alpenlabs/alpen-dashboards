@@ -24,7 +24,8 @@ pub struct BridgeMonitoringContext {
     status_db: Arc<dyn BridgeStatusDb>,
     state: BridgeMonitoringState,
     initial_status_poll_completed: AtomicBool,
-    initial_status_poll_complete: Notify,
+    initial_deposit_status_published: AtomicBool,
+    initial_status_ready: Notify,
 }
 
 impl BridgeMonitoringContext {
@@ -52,7 +53,8 @@ impl BridgeMonitoringContext {
             status_db,
             state,
             initial_status_poll_completed: AtomicBool::new(false),
-            initial_status_poll_complete: Notify::new(),
+            initial_deposit_status_published: AtomicBool::new(false),
+            initial_status_ready: Notify::new(),
         })
     }
 
@@ -87,7 +89,18 @@ impl BridgeMonitoringContext {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            self.initial_status_poll_complete.notify_waiters();
+            self.initial_status_ready.notify_waiters();
+        }
+    }
+
+    /// Marks publication of the first deposit snapshot from the caught-up observer.
+    pub(crate) fn mark_initial_deposit_status_published(&self) {
+        if self
+            .initial_deposit_status_published
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.initial_status_ready.notify_waiters();
         }
     }
 
@@ -97,22 +110,21 @@ impl BridgeMonitoringContext {
 
     fn is_status_available(&self) -> bool {
         self.initial_status_poll_completed.load(Ordering::Acquire)
+            && self
+                .initial_deposit_status_published
+                .load(Ordering::Acquire)
     }
 
     pub(crate) async fn wait_until_initial_status(&self) {
-        if self.is_status_available() {
-            return;
+        loop {
+            let notified = self.initial_status_ready.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_status_available() {
+                return;
+            }
+            notified.await;
         }
-
-        let notified = self.initial_status_poll_complete.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-
-        if self.is_status_available() {
-            return;
-        }
-
-        notified.await;
     }
 
     pub(crate) async fn bridge_status(&self) -> BridgeStatus {
@@ -129,8 +141,7 @@ mod tests {
     use super::*;
     use crate::{
         db::{status::mock::MockBridgeStatusDb, withdrawal_index::mock::MockWithdrawalIndexerDb},
-        state::DepositInfoUpdate,
-        test_utils::{make_deposit_info, TEST_MAX_CONFIRMATIONS},
+        test_utils::{make_deposit_info, make_observed_deposit_status},
         types::DepositStatus,
     };
 
@@ -144,24 +155,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bridge_status_includes_completed_deposit_below_confirmation_cutoff() {
-        // Drive a production update, then query it through the context used by HTTP.
+    async fn bridge_status_includes_observed_deposits() {
+        // Publish the reader snapshot, then query it through the context used by HTTP.
         let context = make_context();
         let info = make_deposit_info(DepositStatus::Complete);
 
         context
             .state()
-            .apply_deposit_info_updates(
-                context.status_db(),
-                vec![DepositInfoUpdate {
-                    deposit_idx: 0,
-                    info,
-                    confirmations: Some(1),
-                }],
-                TEST_MAX_CONFIRMATIONS,
-            )
-            .await
-            .expect("apply deposit update");
+            .replace_observed_deposits(vec![make_observed_deposit_status(info)])
+            .await;
 
         let status = context.bridge_status().await;
 
@@ -190,6 +192,7 @@ mod tests {
         let context = make_context();
 
         context.mark_initial_status_poll_completed();
+        context.mark_initial_deposit_status_published();
 
         assert!(tokio::time::timeout(
             Duration::from_millis(1),
@@ -197,5 +200,32 @@ mod tests {
         )
         .await
         .is_ok());
+    }
+    #[tokio::test(start_paused = true)]
+    async fn initial_status_waits_for_deposit_publication_after_the_poll() {
+        let context = make_context();
+        context.mark_initial_status_poll_completed();
+        assert!(tokio::time::timeout(
+            Duration::from_millis(1),
+            context.wait_until_initial_status()
+        )
+        .await
+        .is_err());
+        context.mark_initial_deposit_status_published();
+        context.wait_until_initial_status().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn initial_status_waits_for_the_poll_after_deposit_publication() {
+        let context = make_context();
+        context.mark_initial_deposit_status_published();
+        assert!(tokio::time::timeout(
+            Duration::from_millis(1),
+            context.wait_until_initial_status()
+        )
+        .await
+        .is_err());
+        context.mark_initial_status_poll_completed();
+        context.wait_until_initial_status().await;
     }
 }

@@ -6,11 +6,13 @@ use std::{collections::BTreeSet, sync::Arc};
 use strata_bridge_primitives::types::DepositIdx;
 use strata_bridge_rpc::types::RpcOperatorStatus;
 use strata_primitives::L1Height;
+use strata_retry::Backoff;
 use strata_tasks::ShutdownGuard;
 
 use super::{
     bridge_rpc,
     context::BridgeMonitoringContext,
+    deposit_status::{DepositStatusError, DepositStatusReader},
     l1::esplora::EsploraClient,
     state::{BridgeMonitoringState, DepositInfoUpdate, ReimbursementInfoUpdate},
     types::{
@@ -21,8 +23,8 @@ use super::{
     withdrawal_status::get_withdrawal_updates,
 };
 
-use tokio::time::{interval, timeout, Duration};
-use tracing::{error, info, warn};
+use tokio::time::{interval, sleep_until, timeout, Duration, Instant, MissedTickBehavior};
+use tracing::{debug, error, info, warn};
 
 /// Deposit indices selected for status updates and withdrawal pairing.
 struct DepositRefreshCandidates {
@@ -69,6 +71,59 @@ pub async fn bridge_monitoring_task(
     Ok(())
 }
 
+/// Refreshes deposit rows on observer progress, periodic bridge updates, and read retries.
+pub async fn deposit_status_monitoring_task(
+    context: Arc<BridgeMonitoringContext>,
+    reader: DepositStatusReader,
+    shutdown: ShutdownGuard,
+) -> Result<()> {
+    let mut progress = reader.status();
+    let mut watch_open = true;
+    let mut refresh = interval(Duration::from_secs(
+        context.config().status_refetch_interval().max(1),
+    ));
+    refresh.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let backoff = context.config().retry_policy().backoff();
+    let base_delay_ms = backoff.base_delay_ms().max(1);
+    let mut retry_delay_ms = base_delay_ms;
+    let mut retry_at = None;
+    loop {
+        tokio::select! {
+            _ = shutdown.wait_for_shutdown() => break,
+            changed = progress.changed(), if watch_open => { watch_open = changed.is_ok(); },
+            _ = refresh.tick() => {},
+            _ = sleep_until(retry_at.unwrap_or_else(Instant::now)), if retry_at.is_some() => {},
+        }
+        // The initial interval tick reads the current watch value without waiting for a change.
+        let answers = context.state().bridge_deposit_answers().await;
+        let rows = tokio::select! {
+            _ = shutdown.wait_for_shutdown() => break,
+            result = reader.read(&answers) => match result {
+                Ok(rows) => Some(rows),
+                Err(error) => {
+                    match error {
+                        DepositStatusError::NotReady | DepositStatusError::SnapshotChanged => {
+                            debug!(%error, "observed deposit view will be retried");
+                        }
+                        _ => warn!(%error, "failed to refresh observed deposit status; retrying"),
+                    }
+                    None
+                }
+            },
+        };
+        if let Some(rows) = rows {
+            context.state().replace_observed_deposits(rows).await;
+            context.mark_initial_deposit_status_published();
+            retry_at = None;
+            retry_delay_ms = base_delay_ms;
+        } else {
+            retry_at = Some(Instant::now() + Duration::from_millis(retry_delay_ms));
+            retry_delay_ms = backoff.next_delay_ms(retry_delay_ms).max(1);
+        }
+    }
+    Ok(())
+}
+
 /// Refreshes operator, deposit, withdrawal, and reimbursement statuses.
 async fn refresh_bridge_status(context: &BridgeMonitoringContext) {
     refresh_operator_statuses(context).await;
@@ -87,8 +142,26 @@ async fn refresh_bridge_status(context: &BridgeMonitoringContext) {
         let deposit_infos =
             get_deposit_infos(context.bridge_rpc(), &candidates.deposit_indices()).await;
 
-        // Deposit statuses need confirmation counts, which require the current Bitcoin tip.
-        if let Some(tip) = tip {
+        // Save every successful answer, including pairing answers fetched without a tip.
+        let answers_recorded = match context
+            .state()
+            .record_bridge_deposit_answers(
+                context.status_db(),
+                &deposit_infos
+                    .iter()
+                    .map(|(_, info)| *info)
+                    .collect::<Vec<_>>(),
+            )
+            .await
+        {
+            Ok(()) => true,
+            Err(error) => {
+                warn!(%error, "failed to persist bridge deposit answers; deposit status updates will retry");
+                false
+            }
+        };
+        // Advance the polling cursor only after its answers are durable and confirmations are known.
+        if let Some(tip) = tip.filter(|_| answers_recorded) {
             refresh_deposit_statuses(context, tip, &candidates.status_candidates, &deposit_infos)
                 .await;
         }
@@ -520,7 +593,11 @@ mod tests {
     use tokio::{runtime::Handle, sync::oneshot};
 
     use crate::{
-        test_utils::{make_deposit_info, make_reimbursement_info, BridgeStatusFixture},
+        db::withdrawal_index::mock::MockWithdrawalIndexerDb,
+        test_utils::{
+            make_deposit_info, make_observed_deposit_status, make_reimbursement_info,
+            BridgeStatusFixture, FailingStatusWriteDb,
+        },
         types::{ChallengeStep, WithdrawalStatus},
     };
 
@@ -595,8 +672,17 @@ mod tests {
             status.operators[0].status,
             RpcOperatorStatus::Offline
         ));
-        assert_eq!(status.deposits.len(), 1);
-        assert!(matches!(status.deposits[0].status, DepositStatus::Complete));
+        let info = make_deposit_info(DepositStatus::Complete);
+        let outpoint = crate::l1::deposits::deposit_request_outpoint(info.deposit_request_txid);
+        assert!(matches!(
+            fixture
+                .state()
+                .bridge_deposit_answers()
+                .await
+                .get(&outpoint),
+            Some(DepositStatus::Complete)
+        ));
+        assert!(status.deposits.is_empty());
     }
 
     // Verifies that RPC failures leave the dashboard's previously known statuses visible.
@@ -622,6 +708,10 @@ mod tests {
         fixture.index_withdrawal_event(1);
         let deposit = make_deposit_info(DepositStatus::Complete);
         fixture.apply_deposit_update(0, deposit, Some(1)).await;
+        fixture
+            .state()
+            .replace_observed_deposits(vec![make_observed_deposit_status(deposit)])
+            .await;
         let previous_withdrawal = fixture.seed_completed_withdrawal(1).await;
         fixture
             .apply_reimbursement_update(0, previous_reimbursement, None)
@@ -809,6 +899,10 @@ mod tests {
         pair_completed_deposits(&fixture, &[0]).await;
         let deposit = make_deposit_info(DepositStatus::Complete);
         fixture.apply_deposit_update(0, deposit, Some(1)).await;
+        fixture
+            .state()
+            .replace_observed_deposits(vec![make_observed_deposit_status(deposit)])
+            .await;
         let pairing_cursor = fixture.state().withdrawal_pairing_cursor().await;
 
         // Discovery fails, but the already paired withdrawal can complete and expose its claim.
@@ -885,6 +979,10 @@ mod tests {
         fixture.index_withdrawal_event(1);
         let deposit = make_deposit_info(DepositStatus::Complete);
         fixture.apply_deposit_update(0, deposit, Some(1)).await;
+        fixture
+            .state()
+            .replace_observed_deposits(vec![make_observed_deposit_status(deposit)])
+            .await;
         let before = fixture.snapshot();
 
         // The tip is unavailable: keep cached confirmations, but pair from bridge/indexed data.
@@ -968,6 +1066,13 @@ mod tests {
             vec![0, 1]
         );
 
+        fixture
+            .state()
+            .replace_observed_deposits(vec![make_observed_deposit_status(make_deposit_info(
+                DepositStatus::InProgress,
+            ))])
+            .await;
+
         // Without a tip, fetch only the pairing batch and preserve cached status.
         refresh_bridge_status(fixture.context()).await;
         assert_eq!(
@@ -982,6 +1087,12 @@ mod tests {
             fixture.snapshot().withdrawal_pairings,
             vec![WithdrawalPairing::new(0, 0)]
         );
+        // Successful pairing answers are durable even though confirmation-dependent work was skipped.
+        assert_eq!(fixture.snapshot().deposit_answers.len(), 1);
+        assert!(matches!(
+            fixture.snapshot().deposit_answers[0].1,
+            crate::db::types::DepositAnswer::Complete
+        ));
         let status = fixture.bridge_status().await;
         assert_eq!(status.deposits.len(), 1);
         assert!(matches!(
@@ -1193,8 +1304,13 @@ mod tests {
             let fixture = make_monitoring_fixture(&server);
             let deposit = make_deposit_info(DepositStatus::Complete);
             fixture.apply_deposit_update(0, deposit, Some(1)).await;
+            fixture
+                .state()
+                .replace_observed_deposits(vec![make_observed_deposit_status(deposit)])
+                .await;
+            fixture.context().mark_initial_deposit_status_published();
 
-            // Run the real loop: its first status poll must release HTTP waiters even when inputs fail.
+            // Deposit rows are ready; the real monitoring loop must complete its first poll even when inputs fail.
             let manager = TaskManager::new(Handle::current());
             let context = Arc::clone(fixture.context());
             let (finished_tx, finished_rx) = oneshot::channel();
@@ -1267,8 +1383,12 @@ mod tests {
     async fn bridge_status_is_served_after_first_poll() {
         let fixture = BridgeStatusFixture::default();
         let info = make_deposit_info(DepositStatus::Complete);
-        fixture.apply_deposit_update(0, info, Some(1)).await;
+        fixture
+            .state()
+            .replace_observed_deposits(vec![make_observed_deposit_status(info)])
+            .await;
         fixture.context().mark_initial_status_poll_completed();
+        fixture.context().mark_initial_deposit_status_published();
 
         let status = get_bridge_status(Arc::clone(fixture.context()))
             .await
@@ -1293,8 +1413,12 @@ mod tests {
         );
 
         let info = make_deposit_info(DepositStatus::Complete);
-        fixture.apply_deposit_update(0, info, Some(1)).await;
+        fixture
+            .state()
+            .replace_observed_deposits(vec![make_observed_deposit_status(info)])
+            .await;
         fixture.context().mark_initial_status_poll_completed();
+        fixture.context().mark_initial_deposit_status_published();
 
         let status = request.await.expect("bridge status").0;
         assert_eq!(status.deposits.len(), 1);
@@ -1302,5 +1426,46 @@ mod tests {
             status.deposits[0].deposit_request_txid,
             info.deposit_request_txid
         );
+    }
+    #[tokio::test]
+    async fn failed_answer_write_keeps_the_deposit_cursor_until_retry() {
+        // Both polls see a terminal deposit old enough to retire. The first answer write fails.
+        let server = TestRpcServer::with_routes(
+            vec![
+                json!({"result": 1}),
+                json!({"result": [0]}),
+                make_completed_deposit_reply(),
+                json!({"result": 1}),
+                json!({"result": [0]}),
+                make_completed_deposit_reply(),
+            ],
+            Router::new()
+                .route(
+                    "/blocks/tip/height",
+                    get(|| async { TEST_CHAIN_TIP_HEIGHT.to_string() }),
+                )
+                .route(
+                    "/tx/{txid}/status",
+                    get(|| async { Json(json!({"confirmed": true, "block_height": 1})) }),
+                ),
+        )
+        .await;
+        let db = FailingStatusWriteDb::default();
+        db.fail_next_deposit_answers.store(true, Ordering::Relaxed);
+        let fixture = BridgeStatusFixture::with_dbs(
+            make_monitoring_config(&server),
+            MockWithdrawalIndexerDb::default(),
+            db,
+        );
+        refresh_bridge_status(fixture.context()).await;
+        assert!(fixture.snapshot().deposit_answers.is_empty());
+        assert!(fixture.state().bridge_deposit_answers().await.is_empty());
+        assert_eq!(fixture.snapshot().cursors.deposit_info, 0);
+
+        // A successful retry saves the answer before moving past the retired deposit.
+        refresh_bridge_status(fixture.context()).await;
+        assert_eq!(fixture.snapshot().deposit_answers.len(), 1);
+        assert_eq!(fixture.state().bridge_deposit_answers().await.len(), 1);
+        assert_eq!(fixture.snapshot().cursors.deposit_info, 1);
     }
 }

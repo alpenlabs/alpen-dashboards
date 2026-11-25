@@ -2,11 +2,14 @@
 
 use std::{
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use bitcoin::{hashes::Hash, Txid};
+use bitcoin::{hashes::Hash, OutPoint, Txid};
 pub(crate) use status_config::test_utils::TEST_MAX_CONFIRMATIONS;
 use status_config::{
     test_utils::{make_bridge_config, LOCAL_ESPLORA_URL},
@@ -18,17 +21,21 @@ use strata_retry::RetryConfig;
 use crate::{
     context::BridgeMonitoringContext,
     db::{
+        error::{DbError, DbResult},
         status::mock::MockBridgeStatusDb,
         traits::{BridgeStatusDb, WithdrawalIndexerDb},
-        types::{BridgeStatusDbSnapshot, DbWithdrawalRequestRow},
+        types::{BridgeStatusDbSnapshot, DbWithdrawalRequestRow, DepositAnswer},
         withdrawal_index::{mock::MockWithdrawalIndexerDb, test_utils::make_withdrawal_request},
     },
+    l1::deposits::deposit_request_outpoint,
     state::{
         BridgeMonitoringState, DepositInfoUpdate, ReimbursementInfoUpdate, WithdrawalInfoUpdate,
     },
     types::{
-        BridgeStatus, ChallengeStep, DepositInfo, DepositStatus, ReimbursementInfo,
-        ReimbursementStatus, WithdrawalInfo, WithdrawalPairing, WithdrawalSeq, WithdrawalStatus,
+        BridgeStatus, ChallengeStep, DepositInfo, DepositStatus, ObservedDepositStatusRow,
+        ReimbursementInfo, ReimbursementStatus, ReimbursementStatusCursor, WithdrawalInfo,
+        WithdrawalPairing, WithdrawalPairingCursor, WithdrawalSeq, WithdrawalStatus,
+        WithdrawalStatusCursor,
     },
     withdrawal_indexer::TASK_NAME,
 };
@@ -61,7 +68,7 @@ impl BridgeStatusFixture {
         )
     }
 
-    fn with_dbs(
+    pub(crate) fn with_dbs(
         config: BridgeMonitoringConfig,
         withdrawal_index_db: impl WithdrawalIndexerDb,
         status_db: impl BridgeStatusDb,
@@ -220,6 +227,81 @@ impl BridgeStatusFixture {
     }
 }
 
+/// Mock status database that fails selected writes once.
+#[derive(Default)]
+pub(crate) struct FailingStatusWriteDb {
+    pub(crate) inner: MockBridgeStatusDb,
+    pub(crate) fail_next_deposit_answers: AtomicBool,
+    pub(crate) deposit_answer_write_count: AtomicUsize,
+    pub(crate) deposit_answer_row_count: AtomicUsize,
+    pub(crate) fail_next_pairings: AtomicBool,
+    pub(crate) fail_next_pairing_cursor: AtomicBool,
+}
+
+impl BridgeStatusDb for FailingStatusWriteDb {
+    fn get_status_snapshot(&self) -> DbResult<BridgeStatusDbSnapshot> {
+        self.inner.get_status_snapshot()
+    }
+
+    fn put_deposit_answers(&self, answers: &[(OutPoint, DepositAnswer)]) -> DbResult<()> {
+        if self
+            .fail_next_deposit_answers
+            .swap(false, Ordering::Relaxed)
+        {
+            return Err(injected_write_failure());
+        }
+        self.deposit_answer_write_count
+            .fetch_add(1, Ordering::Relaxed);
+        self.deposit_answer_row_count
+            .fetch_add(answers.len(), Ordering::Relaxed);
+        self.inner.put_deposit_answers(answers)
+    }
+
+    fn put_withdrawal_info(&self, deposit_idx: DepositIdx, info: &WithdrawalInfo) -> DbResult<()> {
+        self.inner.put_withdrawal_info(deposit_idx, info)
+    }
+
+    fn del_withdrawal_info(&self, deposit_idx: DepositIdx) -> DbResult<bool> {
+        self.inner.del_withdrawal_info(deposit_idx)
+    }
+
+    fn put_withdrawal_pairings(&self, pairings: &[WithdrawalPairing]) -> DbResult<()> {
+        if self.fail_next_pairings.swap(false, Ordering::Relaxed) {
+            return Err(injected_write_failure());
+        }
+        self.inner.put_withdrawal_pairings(pairings)
+    }
+
+    fn del_withdrawal_pairings_range(&self, start: DepositIdx, end: DepositIdx) -> DbResult<()> {
+        self.inner.del_withdrawal_pairings_range(start, end)
+    }
+
+    fn put_deposit_info_cursor(&self, cursor: DepositIdx) -> DbResult<()> {
+        self.inner.put_deposit_info_cursor(cursor)
+    }
+
+    fn put_withdrawal_pairing_cursor(&self, cursor: WithdrawalPairingCursor) -> DbResult<()> {
+        if self.fail_next_pairing_cursor.swap(false, Ordering::Relaxed) {
+            return Err(injected_write_failure());
+        }
+        self.inner.put_withdrawal_pairing_cursor(cursor)
+    }
+
+    fn put_withdrawal_status_cursor(&self, cursor: WithdrawalStatusCursor) -> DbResult<()> {
+        self.inner.put_withdrawal_status_cursor(cursor)
+    }
+
+    fn put_reimbursement_status_cursor(&self, cursor: ReimbursementStatusCursor) -> DbResult<()> {
+        self.inner.put_reimbursement_status_cursor(cursor)
+    }
+}
+
+fn injected_write_failure() -> DbError {
+    DbError::from(sled::Error::Unsupported(
+        "injected write failure".to_owned(),
+    ))
+}
+
 /// Returns a unique temporary database path prefixed by the test name.
 pub(crate) fn make_unique_db_path(test_name: &str) -> PathBuf {
     let now_nanos = SystemTime::now()
@@ -269,5 +351,13 @@ pub(crate) fn make_withdrawal_request_row(seq: WithdrawalSeq, seed: u8) -> DbWit
     DbWithdrawalRequestRow {
         seq,
         request: make_withdrawal_request(seed),
+    }
+}
+
+/// A published reader row for cache and HTTP tests.
+pub(crate) fn make_observed_deposit_status(info: DepositInfo) -> ObservedDepositStatusRow {
+    ObservedDepositStatusRow {
+        request_outpoint: deposit_request_outpoint(info.deposit_request_txid),
+        info,
     }
 }
