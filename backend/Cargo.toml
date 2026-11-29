@@ -20,17 +20,20 @@
     status-utils   = { path = "crates/utils" }
 
     alpen-reth-primitives = { git = "https://github.com/alpenlabs/alpen.git", tag = "v0.3.0-rc.3" }
-    strata-asm-common = { git = "https://github.com/alpenlabs/asm", tag = "v0.3.0-rc.2" }
-    strata-asm-proto-bridge-v1-txs = { git = "https://github.com/alpenlabs/asm", tag = "v0.3.0-rc.2" }
-    strata-bridge-primitives = { git = "https://github.com/alpenlabs/strata-bridge.git", tag = "v0.3.0-rc.4" }
+    # strata-bridge, ASM and strata-common match the bridge client deployed to staging-v2.
+    strata-asm-common = { git = "https://github.com/alpenlabs/asm", tag = "v0.5.0-rc.1" }
+    strata-asm-proto-bridge-txs = { git = "https://github.com/alpenlabs/asm", tag = "v0.5.0-rc.1" }
+    strata-bridge-primitives = { git = "https://github.com/alpenlabs/strata-bridge.git", rev = "7d8384d9e55643f2dce55f766dc6fac280f72fd9" }
     strata-bridge-rpc = { git = "https://github.com/alpenlabs/strata-bridge.git", features = [
       "client",
-    ], tag = "v0.3.0-rc.4" }
-    strata-bridge-tx-graph = { git = "https://github.com/alpenlabs/strata-bridge.git", tag = "v0.3.0-rc.4" }
-    strata-l1-txfmt = { git = "https://github.com/alpenlabs/strata-common", tag = "v0.3.0-rc.2" }
+    ], rev = "7d8384d9e55643f2dce55f766dc6fac280f72fd9" }
+    strata-bridge-tx-graph = { git = "https://github.com/alpenlabs/strata-bridge.git", rev = "7d8384d9e55643f2dce55f766dc6fac280f72fd9" }
+    strata-btc-types = { git = "https://github.com/alpenlabs/strata-common", tag = "v0.4.0" }
+    strata-identifiers = { git = "https://github.com/alpenlabs/strata-common", tag = "v0.4.0" }
+    strata-l1-txfmt = { git = "https://github.com/alpenlabs/strata-common", tag = "v0.4.0" }
     strata-primitives = { git = "https://github.com/alpenlabs/alpen.git", tag = "v0.3.0-rc.3" }
     strata-retry = { git = "https://github.com/alpenlabs/strata-common", tag = "v0.4.0" }
-    strata-tasks = { git = "https://github.com/alpenlabs/strata-common", tag = "v0.3.0-rc.2" }
+    strata-tasks = { git = "https://github.com/alpenlabs/strata-common", tag = "v0.4.0" }
     typed-sled = { git = "https://github.com/alpenlabs/typed-sled" }
 
     # External
