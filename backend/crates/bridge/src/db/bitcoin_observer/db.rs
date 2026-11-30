@@ -37,8 +37,6 @@ pub struct BitcoinObserverDbSled {
 
 impl BitcoinObserverDbSled {
     /// Open the observer database under datadir/bitcoin_observer.
-    // Only the dashboard binary opens this database once the observer is wired in.
-    #[allow(dead_code)]
     pub fn open(datadir: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = datadir.as_ref().join("bitcoin_observer");
         std::fs::create_dir_all(&path)

@@ -18,10 +18,15 @@ use strata_retry::RetryConfig;
 use crate::{
     context::BridgeMonitoringContext,
     db::{
+        bitcoin_observer::mock::MockBitcoinObserverDb,
         status::mock::MockBridgeStatusDb,
         traits::{BridgeStatusDb, WithdrawalIndexerDb},
         types::{BridgeStatusDbSnapshot, DbWithdrawalRequestRow},
         withdrawal_index::{mock::MockWithdrawalIndexerDb, test_utils::make_withdrawal_request},
+    },
+    l1::test_utils::{
+        make_bitcoin_params, MockBitcoinSource, TestBridgeOperators, OBSERVER_RECOVERY_DELAY,
+        TEST_DEPOSIT_AMOUNT, TEST_MAGIC,
     },
     state::{
         BridgeMonitoringState, DepositInfoUpdate, ReimbursementInfoUpdate, WithdrawalInfoUpdate,
@@ -33,9 +38,28 @@ use crate::{
     withdrawal_indexer::TASK_NAME,
 };
 
+/// Monitoring context over a mock Bitcoin source and mock observer storage.
+pub(crate) fn make_bridge_context(
+    config: BridgeMonitoringConfig,
+    withdrawal_index_db: impl WithdrawalIndexerDb,
+    status_db: impl BridgeStatusDb,
+) -> BridgeMonitoringContext<MockBitcoinSource> {
+    let bridge = TestBridgeOperators::new(TEST_MAGIC, TEST_DEPOSIT_AMOUNT, OBSERVER_RECOVERY_DELAY);
+    BridgeMonitoringContext::new(
+        config,
+        toml::from_str("").expect("observer defaults"),
+        Arc::new(make_bitcoin_params(&[(&bridge, 1)])),
+        Arc::new(MockBitcoinSource::default()),
+        Arc::new(MockBitcoinObserverDb::default()),
+        Arc::new(status_db),
+        Arc::new(withdrawal_index_db),
+    )
+    .expect("create bridge monitoring context")
+}
+
 /// Monitoring context over mock databases, with setup through production transitions.
 pub(crate) struct BridgeStatusFixture {
-    context: Arc<BridgeMonitoringContext>,
+    context: Arc<BridgeMonitoringContext<MockBitcoinSource>>,
 }
 
 impl Default for BridgeStatusFixture {
@@ -67,18 +91,11 @@ impl BridgeStatusFixture {
         status_db: impl BridgeStatusDb,
     ) -> Self {
         Self {
-            context: Arc::new(
-                BridgeMonitoringContext::new(
-                    config,
-                    Arc::new(withdrawal_index_db),
-                    Arc::new(status_db),
-                )
-                .expect("create bridge monitoring context"),
-            ),
+            context: Arc::new(make_bridge_context(config, withdrawal_index_db, status_db)),
         }
     }
 
-    pub(crate) fn context(&self) -> &Arc<BridgeMonitoringContext> {
+    pub(crate) fn context(&self) -> &Arc<BridgeMonitoringContext<MockBitcoinSource>> {
         &self.context
     }
 

@@ -20,9 +20,14 @@ pub use db::{
         BridgeStatusDbSnapshot, DbIndexerState, DbWithdrawalEventIndex, DbWithdrawalEventKey,
         DbWithdrawalRequest, DbWithdrawalRequestRow, StatusCursors,
     },
-    BridgeStatusDbSled, WithdrawalIndexerDbSled,
+    BitcoinObserverDbSled, BridgeStatusDbSled, WithdrawalIndexerDbSled,
 };
-pub use l1::esplora::{EsploraClient, EsploraError};
+pub use l1::{
+    esplora::{EsploraClient, EsploraError},
+    observer::{task::run_bitcoin_observer, BitcoinObserverStatus},
+    params::BitcoinParams,
+    rpc::{BitcoinRpcClient, BitcoinRpcInitError},
+};
 pub use status::{bridge_monitoring_task, get_bridge_status};
 pub use types::{
     BridgeStatus, ReimbursementStatusCursor, WithdrawalInfo, WithdrawalPairing,

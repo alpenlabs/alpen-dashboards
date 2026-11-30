@@ -53,9 +53,8 @@ struct CovenantActivation {
 
 /// Validated bridge parameters for Bitcoin observation.
 #[derive(Debug)]
-pub(crate) struct BitcoinParams {
+pub struct BitcoinParams {
     network: Network,
-    magic: MagicBytes,
     genesis_height: L1Height,
     recovery_delay: u16,
     params_hash: sha256::Hash,
@@ -64,13 +63,13 @@ pub(crate) struct BitcoinParams {
 
 impl BitcoinParams {
     /// Loads bridge parameters from a TOML file.
-    pub(crate) fn from_path(path: impl AsRef<Path>) -> Result<Self, BitcoinParamsError> {
+    pub fn from_path(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref();
         let input = fs::read_to_string(path).map_err(|source| BitcoinParamsError::Read {
             path: path.to_owned(),
             source,
         })?;
-        Self::from_toml(&input)
+        Ok(Self::from_toml(&input)?)
     }
 
     /// Parses bridge parameters and derives their covenant activations.
@@ -85,7 +84,6 @@ impl BitcoinParams {
 
         Ok(Self {
             network: params.network,
-            magic,
             genesis_height,
             recovery_delay: params.protocol.recovery_delay,
             params_hash,
@@ -95,10 +93,6 @@ impl BitcoinParams {
 
     pub(crate) fn network(&self) -> Network {
         self.network
-    }
-
-    pub(crate) fn magic(&self) -> MagicBytes {
-        self.magic
     }
 
     pub(crate) fn genesis_height(&self) -> L1Height {
@@ -394,7 +388,13 @@ mod tests {
 
         assert_eq!(params.network(), Network::Regtest);
         assert_eq!(params.genesis_height(), 1);
-        assert_eq!(params.magic(), bridge.params().magic());
+        assert_eq!(
+            params
+                .deposit_params_at(1)
+                .expect("active covenant")
+                .magic(),
+            bridge.params().magic()
+        );
         assert_eq!(params.recovery_delay(), bridge.params().recovery_delay());
         assert_eq!(
             params.params_hash(),
@@ -405,10 +405,11 @@ mod tests {
     #[test]
     fn bitcoin_params_report_missing_file() {
         let path = make_unique_db_path("missing_bitcoin_params").with_extension("toml");
+        let error = BitcoinParams::from_path(&path).expect_err("missing parameter file");
         assert!(matches!(
-            BitcoinParams::from_path(&path),
-            Err(BitcoinParamsError::Read { path: reported, source })
-                if reported == path && source.kind() == std::io::ErrorKind::NotFound
+            error.downcast_ref::<BitcoinParamsError>(),
+            Some(BitcoinParamsError::Read { path: reported, source })
+                if reported == &path && source.kind() == std::io::ErrorKind::NotFound
         ));
     }
 

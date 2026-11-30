@@ -602,7 +602,7 @@ pub(crate) struct BitcoinObserverFixture {
     pub(crate) bridge: TestBridgeOperators,
     pub(crate) user_wallet: TestUserWallet,
     pub(crate) bitcoin_source: MockBitcoinSource,
-    pub(crate) db: FailingBitcoinObserverDb,
+    pub(crate) db: Arc<FailingBitcoinObserverDb>,
     pub(crate) observer: BitcoinObserver<FailingBitcoinObserverDb, MockBitcoinSource>,
 }
 
@@ -614,11 +614,11 @@ impl BitcoinObserverFixture {
         config: BitcoinObserverConfig,
     ) -> Self {
         let bitcoin_source = MockBitcoinSource::default();
-        let db = FailingBitcoinObserverDb::default();
+        let db = Arc::new(FailingBitcoinObserverDb::default());
         let observer = BitcoinObserver::new(
-            db.clone(),
-            bitcoin_source.clone(),
-            params,
+            Arc::clone(&db),
+            Arc::new(bitcoin_source.clone()),
+            Arc::new(params),
             config,
             OBSERVER_MAX_TX_CONFIRMATIONS,
         );
@@ -634,9 +634,9 @@ impl BitcoinObserverFixture {
     /// Replaces the observer over the same DB and Bitcoin source, as after a process restart.
     pub(crate) fn restart(&mut self, params: BitcoinParams, config: BitcoinObserverConfig) {
         self.observer = BitcoinObserver::new(
-            self.db.clone(),
-            self.bitcoin_source.clone(),
-            params,
+            Arc::clone(&self.db),
+            Arc::new(self.bitcoin_source.clone()),
+            Arc::new(params),
             config,
             OBSERVER_MAX_TX_CONFIRMATIONS,
         );

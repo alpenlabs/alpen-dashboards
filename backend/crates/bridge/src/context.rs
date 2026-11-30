@@ -8,30 +8,38 @@ use tokio::time::Duration;
 
 use super::{
     bridge_rpc::RpcClientManager,
-    db::traits::{BridgeStatusDb, WithdrawalIndexerDb},
-    l1::esplora::EsploraClient,
+    db::traits::{BitcoinObserverDb, BridgeStatusDb, WithdrawalIndexerDb},
+    l1::{esplora::EsploraClient, observer::BitcoinObserver, params::BitcoinParams},
     state::BridgeMonitoringState,
     types::BridgeStatus,
 };
-use status_config::BridgeMonitoringConfig;
+use status_config::{BitcoinObserverConfig, BridgeMonitoringConfig};
 
-/// Bridge monitoring task context.
-pub struct BridgeMonitoringContext {
+/// Clients, storage and settings shared by Bitcoin observation and bridge monitoring.
+pub struct BridgeMonitoringContext<B> {
     config: BridgeMonitoringConfig,
+    bitcoin_observer_config: BitcoinObserverConfig,
+    params: Arc<BitcoinParams>,
+    btc_client: Arc<B>,
     bridge_rpc: RpcClientManager,
     esplora_client: EsploraClient,
-    withdrawal_index_db: Arc<dyn WithdrawalIndexerDb>,
+    bitcoin_observer_db: Arc<dyn BitcoinObserverDb>,
     status_db: Arc<dyn BridgeStatusDb>,
+    withdrawal_index_db: Arc<dyn WithdrawalIndexerDb>,
     state: BridgeMonitoringState,
     initial_status_poll_completed: AtomicBool,
     initial_status_poll_complete: Notify,
 }
 
-impl BridgeMonitoringContext {
+impl<B> BridgeMonitoringContext<B> {
     pub fn new(
         config: BridgeMonitoringConfig,
-        withdrawal_index_db: Arc<impl WithdrawalIndexerDb>,
+        bitcoin_observer_config: BitcoinObserverConfig,
+        params: Arc<BitcoinParams>,
+        btc_client: Arc<B>,
+        bitcoin_observer_db: Arc<impl BitcoinObserverDb>,
         status_db: Arc<impl BridgeStatusDb>,
+        withdrawal_index_db: Arc<impl WithdrawalIndexerDb>,
     ) -> anyhow::Result<Self> {
         let bridge_rpc = RpcClientManager::new(&config);
         let esplora_client = EsploraClient::new(
@@ -46,10 +54,14 @@ impl BridgeMonitoringContext {
 
         Ok(Self {
             config,
+            bitcoin_observer_config,
+            params,
+            btc_client,
             bridge_rpc,
             esplora_client,
-            withdrawal_index_db,
+            bitcoin_observer_db,
             status_db,
+            withdrawal_index_db,
             state,
             initial_status_poll_completed: AtomicBool::new(false),
             initial_status_poll_complete: Notify::new(),
@@ -68,12 +80,12 @@ impl BridgeMonitoringContext {
         &self.esplora_client
     }
 
-    pub(crate) fn withdrawal_index_db(&self) -> &dyn WithdrawalIndexerDb {
-        self.withdrawal_index_db.as_ref()
-    }
-
     pub(crate) fn status_db(&self) -> &dyn BridgeStatusDb {
         self.status_db.as_ref()
+    }
+
+    pub(crate) fn withdrawal_index_db(&self) -> &dyn WithdrawalIndexerDb {
+        self.withdrawal_index_db.as_ref()
     }
 
     pub(crate) fn state(&self) -> &BridgeMonitoringState {
@@ -120,6 +132,17 @@ impl BridgeMonitoringContext {
             .bridge_status(self.config.max_tx_confirmations())
             .await
     }
+
+    /// Observer sharing this context's storage, client, params and settings.
+    pub(crate) fn bitcoin_observer(&self) -> BitcoinObserver<dyn BitcoinObserverDb, B> {
+        BitcoinObserver::new(
+            Arc::clone(&self.bitcoin_observer_db),
+            Arc::clone(&self.btc_client),
+            Arc::clone(&self.params),
+            self.bitcoin_observer_config.clone(),
+            self.config.max_tx_confirmations(),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -129,18 +152,18 @@ mod tests {
     use super::*;
     use crate::{
         db::{status::mock::MockBridgeStatusDb, withdrawal_index::mock::MockWithdrawalIndexerDb},
+        l1::test_utils::MockBitcoinSource,
         state::DepositInfoUpdate,
-        test_utils::{make_deposit_info, TEST_MAX_CONFIRMATIONS},
+        test_utils::{make_bridge_context, make_deposit_info, TEST_MAX_CONFIRMATIONS},
         types::DepositStatus,
     };
 
-    fn make_context() -> BridgeMonitoringContext {
-        BridgeMonitoringContext::new(
+    fn make_context() -> BridgeMonitoringContext<MockBitcoinSource> {
+        make_bridge_context(
             make_bridge_config(LOCAL_ESPLORA_URL, &[], None),
-            Arc::new(MockWithdrawalIndexerDb::default()),
-            Arc::new(MockBridgeStatusDb::default()),
+            MockWithdrawalIndexerDb::default(),
+            MockBridgeStatusDb::default(),
         )
-        .expect("create bridge monitoring context")
     }
 
     #[tokio::test]

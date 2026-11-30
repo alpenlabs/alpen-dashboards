@@ -172,8 +172,6 @@ impl DbWithdrawalRequestRow {
 
 /// Network and parsed protocol parameters bound to stored observations.
 /// Changing any of these requires an explicit rescan into a new database.
-// Only tests store observer state until the Bitcoin observer writes it.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BitcoinObserverDbMetadata {
     /// Genesis block hash identifying the Bitcoin network.
@@ -183,7 +181,6 @@ pub struct BitcoinObserverDbMetadata {
 }
 
 /// Persisted observer state; the block advances atomically with its observations.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BitcoinObserverState {
     /// Network and parameters the stored observations belong to.

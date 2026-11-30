@@ -47,8 +47,8 @@ struct WithdrawalPairingCandidates {
 }
 
 /// Periodically fetch bridge status and update bridge cache.
-pub async fn bridge_monitoring_task(
-    context: Arc<BridgeMonitoringContext>,
+pub async fn bridge_monitoring_task<B>(
+    context: Arc<BridgeMonitoringContext<B>>,
     shutdown: ShutdownGuard,
 ) -> Result<()> {
     let mut interval = interval(Duration::from_secs(
@@ -70,7 +70,7 @@ pub async fn bridge_monitoring_task(
 }
 
 /// Refreshes operator, deposit, withdrawal, and reimbursement statuses.
-async fn refresh_bridge_status(context: &BridgeMonitoringContext) {
+async fn refresh_bridge_status<B>(context: &BridgeMonitoringContext<B>) {
     refresh_operator_statuses(context).await;
 
     let tip = fetch_chain_tip(context).await;
@@ -118,7 +118,7 @@ async fn refresh_bridge_status(context: &BridgeMonitoringContext) {
     }
 }
 
-async fn refresh_operator_statuses(context: &BridgeMonitoringContext) {
+async fn refresh_operator_statuses<B>(context: &BridgeMonitoringContext<B>) {
     let mut operator_statuses = Vec::new();
 
     for operator in context.config().operators() {
@@ -142,7 +142,7 @@ async fn refresh_operator_statuses(context: &BridgeMonitoringContext) {
     context.state().update_operators(operator_statuses).await;
 }
 
-async fn fetch_chain_tip(context: &BridgeMonitoringContext) -> Option<L1Height> {
+async fn fetch_chain_tip<B>(context: &BridgeMonitoringContext<B>) -> Option<L1Height> {
     match context.esplora().get_tip_height().await {
         Ok(chain_tip_height) => {
             info!(%chain_tip_height, "bitcoin chain tip");
@@ -155,7 +155,7 @@ async fn fetch_chain_tip(context: &BridgeMonitoringContext) -> Option<L1Height> 
     }
 }
 
-async fn fetch_deposit_indices(context: &BridgeMonitoringContext) -> Option<Vec<DepositIdx>> {
+async fn fetch_deposit_indices<B>(context: &BridgeMonitoringContext<B>) -> Option<Vec<DepositIdx>> {
     match bridge_rpc::get_deposit_indices(context.bridge_rpc()).await {
         Ok(indices) => Some(indices),
         Err(error) => {
@@ -196,8 +196,8 @@ async fn select_deposit_refresh_candidates(
     }
 }
 
-async fn refresh_deposit_statuses(
-    context: &BridgeMonitoringContext,
+async fn refresh_deposit_statuses<B>(
+    context: &BridgeMonitoringContext<B>,
     tip: L1Height,
     candidates: &BTreeSet<DepositIdx>,
     deposit_infos: &[(DepositIdx, DepositInfo)],
@@ -225,7 +225,7 @@ async fn refresh_deposit_statuses(
     }
 }
 
-async fn refresh_withdrawal_statuses(context: &BridgeMonitoringContext, tip: L1Height) {
+async fn refresh_withdrawal_statuses<B>(context: &BridgeMonitoringContext<B>, tip: L1Height) {
     let candidates = context.state().select_withdrawal_status_candidates().await;
     let updates = get_withdrawal_updates(
         context.bridge_rpc(),
@@ -249,7 +249,7 @@ async fn refresh_withdrawal_statuses(context: &BridgeMonitoringContext, tip: L1H
     }
 }
 
-async fn refresh_reimbursement_statuses(context: &BridgeMonitoringContext, tip: L1Height) {
+async fn refresh_reimbursement_statuses<B>(context: &BridgeMonitoringContext<B>, tip: L1Height) {
     let candidates = context
         .state()
         .select_reimbursement_status_candidates()
@@ -270,8 +270,8 @@ async fn refresh_reimbursement_statuses(context: &BridgeMonitoringContext, tip: 
 }
 
 /// Pairs indexed withdrawal requests with candidate deposits and persists the pairings.
-async fn pair_indexed_withdrawals(
-    context: &BridgeMonitoringContext,
+async fn pair_indexed_withdrawals<B>(
+    context: &BridgeMonitoringContext<B>,
     known_deposit_indices: &[DepositIdx],
     candidates: &WithdrawalPairingCandidates,
     deposit_infos: &[(DepositIdx, DepositInfo)],
@@ -474,8 +474,8 @@ fn terminal_reimbursement_txid(info: &ReimbursementInfo) -> Option<Txid> {
 }
 
 /// Return latest bridge status extracted from cache.
-pub async fn get_bridge_status(
-    context: Arc<BridgeMonitoringContext>,
+pub async fn get_bridge_status<B>(
+    context: Arc<BridgeMonitoringContext<B>>,
 ) -> std::result::Result<Json<BridgeStatus>, StatusCode> {
     let initial_status_wait_timeout = context.initial_status_wait_timeout();
     if timeout(

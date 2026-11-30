@@ -1,6 +1,8 @@
 //! Bitcoin deposit observation and canonical-chain reconciliation.
 
-use std::collections::BTreeMap;
+pub(crate) mod task;
+
+use std::{collections::BTreeMap, sync::Arc};
 
 use bitcoin::{blockdata::constants::genesis_block, Block, Network, OutPoint, Transaction};
 use status_config::BitcoinObserverConfig;
@@ -95,7 +97,7 @@ impl BitcoinObserverError {
 
 /// Stored progress and the result of the latest observation poll.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct BitcoinObserverStatus {
+pub struct BitcoinObserverStatus {
     /// Last block committed to observer storage.
     pub(crate) tip: Option<L1BlockCommitment>,
     /// Revision committed with the observed tip.
@@ -106,27 +108,27 @@ pub(crate) struct BitcoinObserverStatus {
 
 /// Writer of Bitcoin deposit observations, processing a bounded batch per poll.
 #[derive(Debug)]
-pub(crate) struct BitcoinObserver<D, R> {
-    db: D,
-    bitcoin_source: R,
-    params: BitcoinParams,
+pub(crate) struct BitcoinObserver<D: ?Sized, R> {
+    db: Arc<D>,
+    btc_client: Arc<R>,
+    params: Arc<BitcoinParams>,
     config: BitcoinObserverConfig,
     max_tx_confirmations: u64,
     metadata_checked: bool,
     status: BitcoinObserverStatus,
 }
 
-impl<D: BitcoinObserverDb, R: BitcoinSource> BitcoinObserver<D, R> {
+impl<D: ?Sized, R> BitcoinObserver<D, R> {
     pub(crate) fn new(
-        db: D,
-        bitcoin_source: R,
-        params: BitcoinParams,
+        db: Arc<D>,
+        btc_client: Arc<R>,
+        params: Arc<BitcoinParams>,
         config: BitcoinObserverConfig,
         max_tx_confirmations: u64,
     ) -> Self {
         Self {
             db,
-            bitcoin_source,
+            btc_client,
             params,
             config,
             max_tx_confirmations,
@@ -134,7 +136,9 @@ impl<D: BitcoinObserverDb, R: BitcoinSource> BitcoinObserver<D, R> {
             status: BitcoinObserverStatus::default(),
         }
     }
+}
 
+impl<D: BitcoinObserverDb + ?Sized, R: BitcoinSource> BitcoinObserver<D, R> {
     pub(crate) fn status(&self) -> &BitcoinObserverStatus {
         &self.status
     }
@@ -146,7 +150,7 @@ impl<D: BitcoinObserverDb, R: BitcoinSource> BitcoinObserver<D, R> {
     }
 
     async fn reconcile(&mut self) -> Result<(), BitcoinObserverError> {
-        let chain = self.bitcoin_source.get_chain_info().await?;
+        let chain = self.btc_client.get_chain_info().await?;
         if chain.network != self.params.network() {
             return Err(BitcoinObserverError::NetworkMismatch {
                 node: chain.network,
@@ -172,7 +176,7 @@ impl<D: BitcoinObserverDb, R: BitcoinSource> BitcoinObserver<D, R> {
     }
 
     async fn initialize(&mut self, chain: &BitcoinChainInfo) -> Result<(), BitcoinObserverError> {
-        let genesis_hash = self.bitcoin_source.get_block_hash(0).await?;
+        let genesis_hash = self.btc_client.get_block_hash(0).await?;
         if genesis_hash != genesis_block(self.params.network()).block_hash() {
             return Err(BitcoinObserverError::GenesisMismatch {
                 network: self.params.network(),
@@ -201,7 +205,7 @@ impl<D: BitcoinObserverDb, R: BitcoinSource> BitcoinObserver<D, R> {
         let anchor = match anchor_height {
             Some(height) => Some(L1BlockCommitment::new(
                 height,
-                self.bitcoin_source
+                self.btc_client
                     .get_block_hash(height)
                     .await?
                     .to_l1_block_id(),
@@ -235,7 +239,7 @@ impl<D: BitcoinObserverDb, R: BitcoinSource> BitcoinObserver<D, R> {
     ) -> Result<bool, BitcoinObserverError> {
         Ok(block.height <= chain.tip.height
             && self
-                .bitcoin_source
+                .btc_client
                 .get_block_hash(block.height)
                 .await?
                 .to_l1_block_id()
@@ -313,7 +317,7 @@ impl<D: BitcoinObserverDb, R: BitcoinSource> BitcoinObserver<D, R> {
                     .ok_or(BitcoinObserverError::HeightOverflow { height: tip.height })?,
                 None => 0,
             };
-            let block = self.bitcoin_source.get_block_at(height).await?;
+            let block = self.btc_client.get_block_at(height).await?;
             if let Some(parent) = state.last_processed_block {
                 if block.header.prev_blockhash.to_l1_block_id() != parent.blkid {
                     return Err(BitcoinObserverError::ChainChanged);

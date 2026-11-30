@@ -86,8 +86,6 @@ pub trait BridgeStatusDb: Send + Sync + 'static {
 /// Does not validate chain progression and assumes writes are issued sequentially.
 /// Reading deposit rows is not atomic with reading observer state; each deposit-row
 /// write stores the supplied observer state in the same transaction.
-// Only tests use this storage until the Bitcoin observer writes to it.
-#[cfg_attr(not(test), allow(dead_code))]
 pub trait BitcoinObserverDb: Send + Sync + 'static {
     /// Returns the stored scan metadata, tip and revision.
     fn get_observer_state(&self) -> DbResult<Option<BitcoinObserverState>>;

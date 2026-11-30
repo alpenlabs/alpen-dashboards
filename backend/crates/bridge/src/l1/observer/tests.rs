@@ -1,6 +1,6 @@
 //! Bitcoin observation through scanning, restarts and reorgs.
 
-use std::{fs, num::NonZeroU32};
+use std::{fs, num::NonZeroU32, sync::Arc};
 
 use bitcoin::{blockdata::constants::genesis_block, Amount, Network, TxOut};
 use bitcoind_async_client::error::ClientError;
@@ -961,9 +961,9 @@ async fn observer_rejects_changed_params_after_sled_reopen() {
     {
         let db = BitcoinObserverDbSled::open(&path).expect("open DB");
         let mut observer = BitcoinObserver::new(
-            db,
-            bitcoin_source.clone(),
-            make_bitcoin_params(&[(&bridge, 1)]),
+            Arc::new(db),
+            Arc::new(bitcoin_source.clone()),
+            Arc::new(make_bitcoin_params(&[(&bridge, 1)])),
             make_config(),
             OBSERVER_MAX_TX_CONFIRMATIONS,
         );
@@ -975,9 +975,9 @@ async fn observer_rejects_changed_params_after_sled_reopen() {
     let changed =
         TestBridgeOperators::new(TEST_MAGIC, TEST_DEPOSIT_AMOUNT, OBSERVER_RECOVERY_DELAY + 1);
     let mut observer = BitcoinObserver::new(
-        db,
-        bitcoin_source,
-        make_bitcoin_params(&[(&changed, 1)]),
+        Arc::new(db),
+        Arc::new(bitcoin_source),
+        Arc::new(make_bitcoin_params(&[(&changed, 1)])),
         make_config(),
         OBSERVER_MAX_TX_CONFIRMATIONS,
     );
@@ -1009,9 +1009,9 @@ async fn observer_restores_requests_and_progress_after_sled_reopen() {
     let saved = {
         let db = BitcoinObserverDbSled::open(&path).expect("open DB");
         let mut observer = BitcoinObserver::new(
-            db,
-            bitcoin_source.clone(),
-            make_bitcoin_params(&[(&bridge, 1)]),
+            Arc::new(db),
+            Arc::new(bitcoin_source.clone()),
+            Arc::new(make_bitcoin_params(&[(&bridge, 1)])),
             make_config(),
             OBSERVER_MAX_TX_CONFIRMATIONS,
         );
@@ -1022,9 +1022,9 @@ async fn observer_restores_requests_and_progress_after_sled_reopen() {
     bitcoin_source.append(vec![bridge.make_deposit(&request_tx, TEST_DEPOSIT_INDEX)]);
     let db = BitcoinObserverDbSled::open(&path).expect("reopen DB");
     let mut observer = BitcoinObserver::new(
-        db,
-        bitcoin_source,
-        make_bitcoin_params(&[(&bridge, 1)]),
+        Arc::new(db),
+        Arc::new(bitcoin_source),
+        Arc::new(make_bitcoin_params(&[(&bridge, 1)])),
         make_config(),
         OBSERVER_MAX_TX_CONFIRMATIONS,
     );
