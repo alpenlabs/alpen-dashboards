@@ -13,6 +13,7 @@
   status-utils.workspace                = true
   strata-asm-common.workspace           = true
   strata-asm-proto-bridge-txs.workspace = true
+  strata-bridge-common.workspace        = true
   strata-bridge-primitives.workspace    = true
   strata-bridge-rpc.workspace           = true
   strata-bridge-tx-graph.workspace      = true
@@ -29,12 +30,14 @@
   bitcoin.workspace          = true
   hex.workspace              = true
   jsonrpsee.workspace        = true
+  musig2.workspace           = true
   reqwest.workspace          = true
   serde.workspace            = true
   serde_json.workspace       = true
   sled.workspace             = true
   thiserror.workspace        = true
   tokio.workspace            = true
+  toml.workspace             = true
   tracing.workspace          = true
 
 [dev-dependencies]
@@ -42,4 +45,3 @@
   status-utils               = { workspace = true, features = [ "test-utils" ] }
   strata-btc-types.workspace = true
   tokio                      = { workspace = true, features = [ "test-util" ] }
-  toml.workspace             = true

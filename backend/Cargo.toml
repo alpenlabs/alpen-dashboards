@@ -23,6 +23,7 @@
     # strata-bridge, ASM and strata-common match the bridge client deployed to staging-v2.
     strata-asm-common = { git = "https://github.com/alpenlabs/asm", tag = "v0.5.0-rc.1" }
     strata-asm-proto-bridge-txs = { git = "https://github.com/alpenlabs/asm", tag = "v0.5.0-rc.1" }
+    strata-bridge-common = { git = "https://github.com/alpenlabs/strata-bridge.git", rev = "7d8384d9e55643f2dce55f766dc6fac280f72fd9" }
     strata-bridge-primitives = { git = "https://github.com/alpenlabs/strata-bridge.git", rev = "7d8384d9e55643f2dce55f766dc6fac280f72fd9" }
     strata-bridge-rpc = { git = "https://github.com/alpenlabs/strata-bridge.git", features = [
       "client",
@@ -44,6 +45,7 @@
     bitcoin = { version = "0.32.102", features = [ "serde" ] }
     hex = { version = "0.4" }
     jsonrpsee = { version = "0.26", features = [ "http-client" ] }
+    musig2 = { git = "https://github.com/alpenlabs/musig2", branch = "fix/deserialization-mismatch" }
     reqwest = { version = "0.13.5", features = [ "json" ] }
     serde = { version = "1", features = [ "derive" ] }
     serde_json = { version = "1.0.154", default-features = false, features = [

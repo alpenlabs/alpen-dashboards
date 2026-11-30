@@ -7,5 +7,8 @@ pub(crate) mod esplora;
 // Only tests build observations until the Bitcoin observer records them.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod observations;
+// Only tests use parameter loading until the Bitcoin observer consumes it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod params;
 #[cfg(test)]
 pub(crate) mod test_utils;

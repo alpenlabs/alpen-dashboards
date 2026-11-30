@@ -1,15 +1,18 @@
 //! Construction of deposit requests and signed spends for tests.
 
+use std::fmt::Write;
+
 use bitcoin::{
     absolute::LockTime,
     hashes::Hash,
     key::TapTweak,
-    secp256k1::{Keypair, Message, SecretKey, SECP256K1},
+    secp256k1::{Keypair, Message, Parity, PublicKey, SecretKey, SECP256K1},
     sighash::{Annex, Prevouts, SighashCache, TapSighashType},
     taproot::{ControlBlock, Signature, TapLeafHash},
     transaction::Version,
     Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness, XOnlyPublicKey,
 };
+use musig2::KeyAggContext;
 use strata_asm_proto_bridge_txs::{
     deposit::DepositTxHeaderAux,
     deposit_request::{
@@ -18,23 +21,31 @@ use strata_asm_proto_bridge_txs::{
     },
 };
 use strata_bridge_tx_graph::transactions::deposit::DepositTx;
+use strata_identifiers::L1Height;
 use strata_l1_txfmt::{MagicBytes, ParseConfig, TagData};
 
-use super::deposits::DepositParams;
+use super::{deposits::DepositParams, params::BitcoinParams};
 
 pub(crate) const TEST_DEPOSIT_INDEX: u32 = 7;
 pub(crate) const TEST_DEPOSIT_DESTINATION: &[u8] = b"deposit destination";
 
 pub(crate) const TEST_ANNEX: &[u8] = &[0x50, 1];
 pub(crate) const TEST_WALLET_SEED: u8 = 2;
-const TEST_MAGIC: MagicBytes = MagicBytes::new(*b"ALPN");
-const TEST_DEPOSIT_AMOUNT: Amount = Amount::from_sat(100_000_000);
-const TEST_RECOVERY_DELAY: u16 = 144;
-const TEST_COVENANT_KEY_SEED: u8 = 1;
+pub(crate) const TEST_MAGIC: MagicBytes = MagicBytes::new(*b"ALPN");
+pub(crate) const TEST_DEPOSIT_AMOUNT: Amount = Amount::from_sat(100_000_000);
+pub(crate) const TEST_RECOVERY_DELAY: u16 = 144;
+const TEST_OPERATOR_KEY_SEED: u8 = 1;
+// Valid, distinct Ed25519 identities for params validation; no P2P behavior is simulated.
+const TEST_P2P_KEYS: [&str; 3] = [
+    "0de7729dcbeb5069136ee4bff1c4f2fd822fe8fbc9b518df434d4f0c6312d8f5",
+    "255ab0da6d468a22910a7cf54021763417c63c28bbafd4e2359daf103bb61e9d",
+    "5866666666666666666666666666666666666666666666666666666666666666",
+];
 
-/// Constructs deposits using a test key representing the bridge operators' covenant authority.
+/// Constructs deposits using the aggregate signing key of a test operator set.
 pub(crate) struct TestBridgeOperators {
     params: DepositParams,
+    operator_keypairs: Vec<Keypair>,
     covenant_keypair: Keypair,
 }
 
@@ -46,16 +57,53 @@ impl Default for TestBridgeOperators {
 
 impl TestBridgeOperators {
     pub(crate) fn new(magic: MagicBytes, deposit_amount: Amount, recovery_delay: u16) -> Self {
-        let covenant_keypair = make_keypair(TEST_COVENANT_KEY_SEED);
+        Self::with_operator_seeds(
+            magic,
+            deposit_amount,
+            recovery_delay,
+            &[TEST_OPERATOR_KEY_SEED],
+        )
+    }
+
+    pub(crate) fn with_operator_seeds(
+        magic: MagicBytes,
+        deposit_amount: Amount,
+        recovery_delay: u16,
+        seeds: &[u8],
+    ) -> Self {
+        // Production lifts x-only operator keys to even Y; normalize the secrets to match.
+        let operator_keypairs = seeds
+            .iter()
+            .map(|seed| {
+                let keypair = make_keypair(*seed);
+                let secret = match keypair.x_only_public_key().1 {
+                    Parity::Even => keypair.secret_key(),
+                    Parity::Odd => keypair.secret_key().negate(),
+                };
+                Keypair::from_secret_key(SECP256K1, &secret)
+            })
+            .collect::<Vec<_>>();
+        let context = KeyAggContext::new(operator_keypairs.iter().map(Keypair::public_key))
+            .expect("operator key aggregation");
+        let aggregate_secret: SecretKey = context
+            .aggregated_seckey(
+                operator_keypairs
+                    .iter()
+                    .map(|keypair| keypair.secret_key().into()),
+            )
+            .expect("aggregate operator secret");
+        let covenant_keypair = Keypair::from_secret_key(SECP256K1, &aggregate_secret);
+        let aggregate_public: PublicKey = context.aggregated_pubkey();
         let params = DepositParams::new(
             magic,
-            covenant_keypair.x_only_public_key().0,
+            aggregate_public.x_only_public_key().0,
             deposit_amount,
             recovery_delay,
         )
         .expect("deposit parameters");
         Self {
             params,
+            operator_keypairs,
             covenant_keypair,
         }
     }
@@ -298,6 +346,70 @@ impl TestUserWallet {
             )
             .expect("recovery signature verifies against the user's key");
     }
+}
+
+/// Loads observation parameters from the test operator schedule.
+pub(crate) fn make_bitcoin_params(schedule: &[(&TestBridgeOperators, L1Height)]) -> BitcoinParams {
+    BitcoinParams::from_toml(&make_params_toml(schedule)).expect("bridge parameters")
+}
+
+/// Builds a bridge params document with operator indices in schedule order.
+pub(crate) fn make_params_toml(schedule: &[(&TestBridgeOperators, L1Height)]) -> String {
+    let (first_bridge, _) = schedule.first().expect("at least one operator set");
+    let params = first_bridge.params();
+    let admin_key = first_bridge.operator_keypairs[0].x_only_public_key().0;
+    let mut document = format!(
+        r#"
+network = "regtest"
+genesis_height = 1
+[keys.admin]
+pubkeys = ["{admin_key}"]
+threshold = 1
+[protocol]
+bury_depth = 6
+magic_bytes = "{}"
+deposit_amount = {}
+stake_amount = 10000000
+operator_fee = 1000
+sweep_fee_rate = 10
+recovery_delay = {}
+contest_timelock = 144
+proof_timelock = 144
+ack_timelock = 432
+nack_timelock = 144
+contested_payout_timelock = 1008
+unstaking_timelock = 2016
+"#,
+        params.magic().as_str().expect("test network magic"),
+        params.deposit_amount().to_sat(),
+        params.recovery_delay()
+    );
+    let mut operator_index = 0;
+    for (period, (bridge, height)) in schedule.iter().enumerate() {
+        for keypair in &bridge.operator_keypairs {
+            let covenant_key = keypair.x_only_public_key().0;
+            let p2p_key = TEST_P2P_KEYS
+                .get(operator_index)
+                .expect("add a TEST_P2P_KEYS entry for each operator in the test schedule");
+            writeln!(
+                document,
+                r#"
+[[keys.operators]]
+index = {operator_index}
+covenant_key = "{covenant_key}"
+p2p_key = "{p2p_key}"
+payout_descriptor = "04{covenant_key}"
+activation_height = {height}"#
+            )
+            .expect("operator TOML");
+            if let Some((_, next_height)) = schedule.get(period + 1) {
+                writeln!(document, "deactivation_height = {next_height}")
+                    .expect("deactivation height");
+            }
+            operator_index += 1;
+        }
+    }
+    document
 }
 
 /// Builds an unsigned request spend; the caller supplies its outputs and witness.
