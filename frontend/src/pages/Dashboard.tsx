@@ -1,10 +1,8 @@
-import { lazy, Suspense, useState } from 'react';
+import { useState } from 'react';
 import { Link, useLocation } from 'react-router';
-import { useNetworkStatus } from '../hooks/useNetworkStatus';
-import '../styles/network.css';
+import Bridge from './Bridge';
 
-const StatusCard = lazy(() => import('../components/StatusCard'));
-const Bridge = lazy(() => import('./Bridge'));
+const bridgePaths = ['/', '/bridge'];
 
 const externalNavLinks = [
   { label: 'Home', href: 'https://alpen.org/' },
@@ -18,7 +16,7 @@ export default function Dashboard() {
     setMenuOpen(prev => !prev);
   };
   const { pathname } = useLocation(); // Get current URL path
-  const { data, isLoading, error } = useNetworkStatus();
+  const isBridgePage = bridgePaths.includes(pathname);
 
   return (
     <div className="dashboard">
@@ -53,14 +51,7 @@ export default function Dashboard() {
           <div className="primary-nav-links">
             <Link
               to="/"
-              className={`menu-item ${pathname === '/' ? 'active' : ''}`}
-              onClick={() => setMenuOpen(false)}
-            >
-              Network
-            </Link>
-            <Link
-              to="/bridge"
-              className={`menu-item ${pathname === '/bridge' ? 'active' : ''}`}
+              className={`menu-item ${isBridgePage ? 'active' : ''}`}
               onClick={() => setMenuOpen(false)}
             >
               Bridge
@@ -85,48 +76,8 @@ export default function Dashboard() {
       </div>
 
       <div className="content">
-        {/* Network Monitor Page */}
-        {pathname === '/' && (
-          <div>
-            {error && <p className="error-text">Error loading data</p>}
-
-            <Suspense fallback={<p className="loading-text">Loading...</p>}>
-              {isLoading ? (
-                <p className="loading-text">Loading...</p>
-              ) : (
-                <>
-                  <div className="status-cards">
-                    <StatusCard
-                      title="Alpen sequencer"
-                      status={data?.alpen_sequencer.toUpperCase() ?? 'Unknown'}
-                    />
-                    <StatusCard
-                      title="Alpen RPC"
-                      status={data?.alpen_rpc.toUpperCase() ?? 'Unknown'}
-                    />
-                    <StatusCard
-                      title="Alpen bundler"
-                      status={data?.alpen_bundler.toUpperCase() ?? 'Unknown'}
-                    />
-                  </div>
-                  <div className="status-cards status-cards-centered">
-                    <StatusCard
-                      title="Strata sequencer"
-                      status={data?.strata_sequencer.toUpperCase() ?? 'Unknown'}
-                    />
-                    <StatusCard
-                      title="Strata RPC"
-                      status={data?.strata_rpc.toUpperCase() ?? 'Unknown'}
-                    />
-                  </div>
-                </>
-              )}
-            </Suspense>
-          </div>
-        )}
-
         {/* Bridge Page Content */}
-        {pathname === '/bridge' && (
+        {isBridgePage && (
           <div className="bridge-content">
             <Bridge></Bridge>
           </div>

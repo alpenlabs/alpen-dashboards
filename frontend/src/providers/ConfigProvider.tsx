@@ -6,7 +6,6 @@ export interface AppConfig {
   bitcoinExplorerUrl: string;
   alpenExplorerUrl: string;
   bridgeStatusRefetchIntervalS: number;
-  networkStatusRefetchIntervalS: number;
   environment: string;
 }
 
