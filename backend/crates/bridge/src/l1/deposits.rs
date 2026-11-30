@@ -103,6 +103,7 @@ impl DepositParams {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn magic(&self) -> MagicBytes {
         self.magic
     }
@@ -111,10 +112,12 @@ impl DepositParams {
         self.covenant_key
     }
 
+    #[cfg(test)]
     pub(crate) fn deposit_amount(&self) -> Amount {
         self.deposit_amount
     }
 
+    #[cfg(test)]
     pub(crate) fn recovery_delay(&self) -> u16 {
         self.recovery_delay
     }

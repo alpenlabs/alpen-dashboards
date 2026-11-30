@@ -100,6 +100,18 @@ impl BitcoinObserverConfig {
     pub fn reorg_safe_depth(&self) -> NonZeroU32 {
         self.reorg_safe_depth
     }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn with_blocks_per_batch(mut self, blocks_per_batch: NonZeroU32) -> Self {
+        self.blocks_per_batch = blocks_per_batch;
+        self
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn with_reorg_safe_depth(mut self, reorg_safe_depth: NonZeroU32) -> Self {
+        self.reorg_safe_depth = reorg_safe_depth;
+        self
+    }
 }
 
 fn default_request_timeout_s() -> NonZeroU64 {

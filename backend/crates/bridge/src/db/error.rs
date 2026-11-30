@@ -72,6 +72,16 @@ pub enum DbError {
     Sled(#[from] typed_sled::error::Error),
 }
 
+impl DbError {
+    /// Whether the failure was caused by storage I/O.
+    pub(crate) fn is_io(&self) -> bool {
+        matches!(
+            self,
+            Self::Sled(typed_sled::error::Error::SledError(sled::Error::Io(_)))
+        )
+    }
+}
+
 impl From<sled::Error> for DbError {
     fn from(value: sled::Error) -> Self {
         Self::Sled(value.into())

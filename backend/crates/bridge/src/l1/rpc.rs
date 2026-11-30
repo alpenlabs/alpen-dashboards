@@ -188,6 +188,11 @@ mod tests {
         BitcoinChainInfo, BitcoinRpcClient, BitcoinRpcError, BitcoinRpcInitError, BitcoinSource,
     };
 
+    use crate::l1::test_utils::{
+        make_bitcoin_block, TestBridgeOperators, TestUserWallet, TEST_DEPOSIT_INDEX,
+        TEST_WALLET_SEED,
+    };
+
     const TEST_RPC_USER: &str = "test";
     const TEST_RPC_PASSWORD: &str = "password";
     const TEST_AUTHORIZATION: &str = "Basic dGVzdDpwYXNzd29yZA==";
@@ -546,5 +551,60 @@ mod tests {
             Err(BitcoinRpcError::InvalidBlock(0))
         ));
         assert_eq!(server.attempts(), 2);
+    }
+
+    #[tokio::test]
+    async fn bitcoin_rpc_accepts_witness_commitment() {
+        let bridge = TestBridgeOperators::default();
+        let user_wallet = TestUserWallet::new(TEST_WALLET_SEED);
+        let request = user_wallet.make_request(bridge.params(), 0);
+        let deposit = bridge.make_deposit(&request, TEST_DEPOSIT_INDEX);
+        let block = make_bitcoin_block(
+            genesis_block(Network::Regtest).block_hash(),
+            1,
+            1,
+            vec![request, deposit],
+        );
+        let server = TestRpcServer::new(vec![
+            json!({"result": block.block_hash()}),
+            json!({"result": hex::encode(serialize(&block))}),
+        ])
+        .await;
+        assert_eq!(
+            make_client(server.url(), 0)
+                .get_block_at(1)
+                .await
+                .expect("witness-bearing block"),
+            block
+        );
+    }
+
+    #[tokio::test]
+    async fn bitcoin_rpc_rejects_tampered_witness() {
+        let bridge = TestBridgeOperators::default();
+        let user_wallet = TestUserWallet::new(TEST_WALLET_SEED);
+        let request = user_wallet.make_request(bridge.params(), 0);
+        let deposit = bridge.make_deposit(&request, TEST_DEPOSIT_INDEX);
+        let mut block = make_bitcoin_block(
+            genesis_block(Network::Regtest).block_hash(),
+            1,
+            1,
+            vec![request, deposit],
+        );
+        let hash = block.block_hash();
+        // A corrupted witness leaves txids and the header unchanged; only BIP141 catches it.
+        block.txdata[2].input[0].witness = bitcoin::Witness::from_slice(&[[0u8; 64]]);
+        assert_eq!(block.block_hash(), hash);
+        assert!(block.check_merkle_root());
+        assert!(!block.check_witness_commitment());
+        let server = TestRpcServer::new(vec![
+            json!({"result": hash}),
+            json!({"result": hex::encode(serialize(&block))}),
+        ])
+        .await;
+        assert!(matches!(
+            make_client(server.url(), 0).get_block_at(1).await,
+            Err(BitcoinRpcError::InvalidBlock(1))
+        ));
     }
 }

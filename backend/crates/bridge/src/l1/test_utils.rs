@@ -1,18 +1,27 @@
-//! Construction of deposit requests and signed spends for tests.
+//! Deposit actors, Bitcoin blocks and observer fixtures for tests.
 
-use std::fmt::Write;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fmt::Write,
+    io,
+    sync::{Arc, Mutex},
+};
 
 use bitcoin::{
     absolute::LockTime,
+    blockdata::constants::genesis_block,
     hashes::Hash,
     key::TapTweak,
     secp256k1::{Keypair, Message, Parity, PublicKey, SecretKey, SECP256K1},
     sighash::{Annex, Prevouts, SighashCache, TapSighashType},
     taproot::{ControlBlock, Signature, TapLeafHash},
     transaction::Version,
-    Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness, XOnlyPublicKey,
+    Amount, Block, BlockHash, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut,
+    Txid, Witness, XOnlyPublicKey,
 };
+use bitcoind_async_client::error::ClientError;
 use musig2::KeyAggContext;
+use status_config::BitcoinObserverConfig;
 use strata_asm_proto_bridge_txs::{
     deposit::DepositTxHeaderAux,
     deposit_request::{
@@ -21,10 +30,23 @@ use strata_asm_proto_bridge_txs::{
     },
 };
 use strata_bridge_tx_graph::transactions::deposit::DepositTx;
-use strata_identifiers::L1Height;
+use strata_btc_types::BlockHashExt;
+use strata_identifiers::{L1BlockCommitment, L1Height};
 use strata_l1_txfmt::{MagicBytes, ParseConfig, TagData};
 
-use super::{deposits::DepositParams, params::BitcoinParams};
+use super::{
+    deposits::DepositParams,
+    observations::{BlockObservations, ObservedDeposit},
+    observer::{BitcoinObserver, BitcoinObserverError, BitcoinObserverStatus},
+    params::BitcoinParams,
+    rpc::{BitcoinChainInfo, BitcoinRpcError, BitcoinSource},
+};
+use crate::db::{
+    bitcoin_observer::mock::MockBitcoinObserverDb,
+    error::{DbError, DbResult},
+    traits::BitcoinObserverDb,
+    types::BitcoinObserverState,
+};
 
 pub(crate) const TEST_DEPOSIT_INDEX: u32 = 7;
 pub(crate) const TEST_DEPOSIT_DESTINATION: &[u8] = b"deposit destination";
@@ -34,6 +56,9 @@ pub(crate) const TEST_WALLET_SEED: u8 = 2;
 pub(crate) const TEST_MAGIC: MagicBytes = MagicBytes::new(*b"ALPN");
 pub(crate) const TEST_DEPOSIT_AMOUNT: Amount = Amount::from_sat(100_000_000);
 pub(crate) const TEST_RECOVERY_DELAY: u16 = 144;
+pub(crate) const OBSERVER_MAX_TX_CONFIRMATIONS: u64 = 12;
+// Longer than the default six-block rollback window, while keeping test chains small.
+pub(crate) const OBSERVER_RECOVERY_DELAY: u16 = 12;
 const TEST_OPERATOR_KEY_SEED: u8 = 1;
 // Valid, distinct Ed25519 identities for params validation; no P2P behavior is simulated.
 const TEST_P2P_KEYS: [&str; 3] = [
@@ -346,6 +371,323 @@ impl TestUserWallet {
             )
             .expect("recovery signature verifies against the user's key");
     }
+}
+
+/// Active Bitcoin chain with one-shot block-read failures or replacement responses.
+#[derive(Debug, Clone)]
+pub(crate) struct MockBitcoinSource {
+    chain: Arc<Mutex<TestBitcoinChain>>,
+}
+
+#[derive(Debug)]
+struct TestBitcoinChain {
+    blocks: Vec<Block>,
+    next_nonce: u32,
+    block_replies: BTreeMap<L1Height, VecDeque<Result<Block, BitcoinRpcError>>>,
+}
+
+impl Default for MockBitcoinSource {
+    fn default() -> Self {
+        Self {
+            chain: Arc::new(Mutex::new(TestBitcoinChain {
+                blocks: vec![genesis_block(Network::Regtest)],
+                next_nonce: 1,
+                block_replies: BTreeMap::new(),
+            })),
+        }
+    }
+}
+
+impl MockBitcoinSource {
+    /// Appends a block with a coinbase and valid transaction and witness commitments.
+    pub(crate) fn append(&self, transactions: Vec<Transaction>) -> Block {
+        let mut chain = self.chain.lock().expect("test chain");
+        let height = L1Height::try_from(chain.blocks.len()).expect("test height");
+        let parent = chain.blocks.last().expect("genesis").block_hash();
+        let block = make_bitcoin_block(parent, height, chain.next_nonce, transactions);
+        chain.next_nonce += 1;
+        chain.blocks.push(block.clone());
+        block
+    }
+
+    pub(crate) fn append_empty(&self, count: u32) {
+        for _ in 0..count {
+            self.append(Vec::new());
+        }
+    }
+
+    /// Removes the active suffix; subsequent appends form a different branch.
+    pub(crate) fn truncate(&self, tip: L1Height) {
+        self.chain
+            .lock()
+            .expect("test chain")
+            .blocks
+            .truncate(tip as usize + 1);
+    }
+
+    pub(crate) fn block(&self, height: L1Height) -> Block {
+        self.chain.lock().expect("test chain").blocks[height as usize].clone()
+    }
+
+    pub(crate) fn reply_once(&self, height: L1Height, reply: Result<Block, BitcoinRpcError>) {
+        self.chain
+            .lock()
+            .expect("test chain")
+            .block_replies
+            .entry(height)
+            .or_default()
+            .push_back(reply);
+    }
+
+    pub(crate) fn assert_faults_consumed(&self) {
+        assert!(self
+            .chain
+            .lock()
+            .expect("test chain")
+            .block_replies
+            .values()
+            .all(VecDeque::is_empty));
+    }
+}
+
+impl BitcoinSource for MockBitcoinSource {
+    async fn get_chain_info(&self) -> Result<BitcoinChainInfo, BitcoinRpcError> {
+        let chain = self.chain.lock().expect("test chain");
+        Ok(BitcoinChainInfo {
+            network: Network::Regtest,
+            tip: L1BlockCommitment::new(
+                (chain.blocks.len() - 1) as L1Height,
+                chain
+                    .blocks
+                    .last()
+                    .expect("genesis")
+                    .block_hash()
+                    .to_l1_block_id(),
+            ),
+        })
+    }
+
+    async fn get_block_hash(&self, height: L1Height) -> Result<BlockHash, BitcoinRpcError> {
+        self.chain
+            .lock()
+            .expect("test chain")
+            .blocks
+            .get(height as usize)
+            .map(Block::block_hash)
+            .ok_or_else(|| ClientError::Server(-8, "height beyond tip".into()).into())
+    }
+
+    async fn get_block_at(&self, height: L1Height) -> Result<Block, BitcoinRpcError> {
+        let mut chain = self.chain.lock().expect("test chain");
+        if let Some(reply) = chain
+            .block_replies
+            .get_mut(&height)
+            .and_then(VecDeque::pop_front)
+        {
+            return reply;
+        }
+        chain
+            .blocks
+            .get(height as usize)
+            .cloned()
+            .ok_or_else(|| ClientError::Server(-8, "height beyond tip".into()).into())
+    }
+}
+
+/// Point at which a one-shot block write fails.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum BlockWriteFailure {
+    BeforeCommit,
+    AfterCommit,
+}
+
+/// Observer storage with narrowly scoped, one-shot persistence failures.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FailingBitcoinObserverDb {
+    inner: Arc<MockBitcoinObserverDb>,
+    faults: Arc<Mutex<ObserverDbFaults>>,
+}
+
+#[derive(Debug, Default)]
+struct ObserverDbFaults {
+    block_write: Option<BlockWriteFailure>,
+    prune: bool,
+    missing_state: bool,
+}
+
+impl FailingBitcoinObserverDb {
+    pub(crate) fn fail_block_write(&self, failure: BlockWriteFailure) {
+        let mut faults = self.faults.lock().expect("DB faults");
+        assert!(
+            faults.block_write.replace(failure).is_none(),
+            "unconsumed write fault"
+        );
+    }
+
+    pub(crate) fn fail_prune(&self) {
+        let mut faults = self.faults.lock().expect("DB faults");
+        assert!(!faults.prune, "unconsumed prune fault");
+        faults.prune = true;
+    }
+
+    /// Simulates state disappearing after initialization without modifying the shared mock.
+    pub(crate) fn hide_state_once(&self) {
+        self.faults.lock().expect("DB faults").missing_state = true;
+    }
+
+    pub(crate) fn assert_faults_consumed(&self) {
+        let faults = self.faults.lock().expect("DB faults");
+        assert!(faults.block_write.is_none() && !faults.prune && !faults.missing_state);
+    }
+}
+
+impl BitcoinObserverDb for FailingBitcoinObserverDb {
+    fn get_observer_state(&self) -> DbResult<Option<BitcoinObserverState>> {
+        if std::mem::take(&mut self.faults.lock().expect("DB faults").missing_state) {
+            return Ok(None);
+        }
+        self.inner.get_observer_state()
+    }
+
+    fn put_observer_state(&self, state: &BitcoinObserverState) -> DbResult<()> {
+        self.inner.put_observer_state(state)
+    }
+
+    fn get_deposit(&self, outpoint: OutPoint) -> DbResult<Option<ObservedDeposit>> {
+        self.inner.get_deposit(outpoint)
+    }
+
+    fn get_deposits(&self) -> DbResult<Vec<ObservedDeposit>> {
+        self.inner.get_deposits()
+    }
+
+    fn get_block_observations(&self, height: L1Height) -> DbResult<Option<BlockObservations>> {
+        self.inner.get_block_observations(height)
+    }
+
+    fn put_block_observations(
+        &self,
+        block: &BlockObservations,
+        state: &BitcoinObserverState,
+    ) -> DbResult<()> {
+        let fault = self.faults.lock().expect("DB faults").block_write.take();
+        if matches!(fault, Some(BlockWriteFailure::BeforeCommit)) {
+            return Err(make_db_io_error());
+        }
+        self.inner.put_block_observations(block, state)?;
+        if matches!(fault, Some(BlockWriteFailure::AfterCommit)) {
+            return Err(make_db_io_error());
+        }
+        Ok(())
+    }
+
+    fn del_block_observations(
+        &self,
+        block: L1BlockCommitment,
+        state: &BitcoinObserverState,
+    ) -> DbResult<()> {
+        self.inner.del_block_observations(block, state)
+    }
+
+    fn prune_block_observations_to_height(&self, height: L1Height) -> DbResult<()> {
+        if std::mem::take(&mut self.faults.lock().expect("DB faults").prune) {
+            return Err(make_db_io_error());
+        }
+        self.inner.prune_block_observations_to_height(height)
+    }
+}
+
+/// Deposit actors and a real observer over a controllable chain and shared storage.
+pub(crate) struct BitcoinObserverFixture {
+    pub(crate) bridge: TestBridgeOperators,
+    pub(crate) user_wallet: TestUserWallet,
+    pub(crate) bitcoin_source: MockBitcoinSource,
+    pub(crate) db: FailingBitcoinObserverDb,
+    pub(crate) observer: BitcoinObserver<FailingBitcoinObserverDb, MockBitcoinSource>,
+}
+
+impl BitcoinObserverFixture {
+    pub(crate) fn new(
+        bridge: TestBridgeOperators,
+        user_wallet: TestUserWallet,
+        params: BitcoinParams,
+        config: BitcoinObserverConfig,
+    ) -> Self {
+        let bitcoin_source = MockBitcoinSource::default();
+        let db = FailingBitcoinObserverDb::default();
+        let observer = BitcoinObserver::new(
+            db.clone(),
+            bitcoin_source.clone(),
+            params,
+            config,
+            OBSERVER_MAX_TX_CONFIRMATIONS,
+        );
+        Self {
+            bridge,
+            user_wallet,
+            bitcoin_source,
+            db,
+            observer,
+        }
+    }
+
+    /// Replaces the observer over the same DB and Bitcoin source, as after a process restart.
+    pub(crate) fn restart(&mut self, params: BitcoinParams, config: BitcoinObserverConfig) {
+        self.observer = BitcoinObserver::new(
+            self.db.clone(),
+            self.bitcoin_source.clone(),
+            params,
+            config,
+            OBSERVER_MAX_TX_CONFIRMATIONS,
+        );
+    }
+
+    pub(crate) async fn poll(&mut self) -> Result<BitcoinObserverStatus, BitcoinObserverError> {
+        self.observer.poll().await?;
+        Ok(self.observer.status().clone())
+    }
+
+    pub(crate) fn observed(&self, outpoint: OutPoint) -> Option<ObservedDeposit> {
+        self.db.get_deposit(outpoint).expect("deposit row")
+    }
+
+    pub(crate) fn observed_all(&self) -> Vec<ObservedDeposit> {
+        self.db.get_deposits().expect("deposit rows")
+    }
+}
+
+/// Builds block commitments without simulating mining or wallet funding validation.
+pub(crate) fn make_bitcoin_block(
+    parent: BlockHash,
+    height: L1Height,
+    nonce: u32,
+    transactions: Vec<Transaction>,
+) -> Block {
+    let mut block = genesis_block(Network::Regtest);
+    block.header.prev_blockhash = parent;
+    block.header.time += height;
+    block.header.nonce = nonce;
+    let coinbase = &mut block.txdata[0];
+    coinbase.input[0].script_sig = ScriptBuf::builder()
+        .push_int(i64::from(height))
+        .into_script();
+    coinbase.input[0].witness = Witness::from_slice(&[[0u8; 32]]);
+    block.txdata.extend(transactions);
+    let commitment =
+        Block::compute_witness_commitment(&block.witness_root().expect("witness root"), &[0; 32]);
+    let mut script = vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
+    script.extend_from_slice(commitment.as_byte_array());
+    block.txdata[0].output.push(TxOut {
+        value: Amount::ZERO,
+        script_pubkey: ScriptBuf::from_bytes(script),
+    });
+    block.header.merkle_root = block.compute_merkle_root().expect("transaction root");
+    assert!(block.check_merkle_root() && block.check_witness_commitment());
+    block
+}
+
+fn make_db_io_error() -> DbError {
+    sled::Error::Io(io::Error::other("injected observer storage failure")).into()
 }
 
 /// Loads observation parameters from the test operator schedule.
