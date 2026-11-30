@@ -229,10 +229,10 @@ async fn observer_ignores_deposit_for_unscanned_request() {
     let request_tx = fixture.user_wallet.make_request(fixture.bridge.params(), 0);
     fixture.bitcoin_source.append(vec![request_tx.clone()]);
     let params = make_bitcoin_params(&[(&fixture.bridge, 1)]);
-    let config = make_bitcoin_observer_config();
+    let depth = make_bitcoin_observer_config().reorg_safe_depth();
     // Move the initial scan beyond the request using the production visibility boundary.
     let mut tip = 1;
-    while initial_scan_height(&params, &config, OBSERVER_MAX_TX_CONFIRMATIONS, tip)
+    while initial_scan_height(&params, depth, OBSERVER_MAX_TX_CONFIRMATIONS, tip)
         .expect("first height")
         <= 1
     {
@@ -258,7 +258,7 @@ async fn observer_includes_request_at_first_sync_boundary() {
     let mut tip = 3;
     while initial_scan_height(
         &params,
-        &make_bitcoin_observer_config(),
+        make_bitcoin_observer_config().reorg_safe_depth(),
         OBSERVER_MAX_TX_CONFIRMATIONS,
         tip,
     )
@@ -1074,7 +1074,7 @@ fn observer_checks_first_sync_lookback_overflow() {
     assert!(matches!(
         initial_scan_height(
             &make_bitcoin_params(&[(&bridge, 1)]),
-            &make_bitcoin_observer_config(),
+            make_bitcoin_observer_config().reorg_safe_depth(),
             u64::MAX,
             100
         ),
@@ -1235,7 +1235,7 @@ async fn poll_to_tip(fixture: &mut BitcoinObserverFixture) -> BitcoinObserverSta
 /// Observes empty blocks up to the last tip whose first sync would still scan `height`.
 async fn observe_last_tracked_tip(fixture: &mut BitcoinObserverFixture, height: L1Height) {
     let params = make_bitcoin_params(&[(&fixture.bridge, 1)]);
-    let config = make_bitcoin_observer_config();
+    let depth = make_bitcoin_observer_config().reorg_safe_depth();
     loop {
         let tip = fixture
             .bitcoin_source
@@ -1245,7 +1245,7 @@ async fn observe_last_tracked_tip(fixture: &mut BitcoinObserverFixture, height: 
             .tip
             .height;
         let next_first =
-            initial_scan_height(&params, &config, OBSERVER_MAX_TX_CONFIRMATIONS, tip + 1)
+            initial_scan_height(&params, depth, OBSERVER_MAX_TX_CONFIRMATIONS, tip + 1)
                 .expect("first-sync height");
         if next_first > height {
             break;

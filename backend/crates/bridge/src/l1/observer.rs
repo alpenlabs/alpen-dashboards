@@ -2,7 +2,7 @@
 
 pub(crate) mod task;
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc};
 
 use bitcoin::{blockdata::constants::genesis_block, Block, Network, OutPoint, Transaction};
 use status_config::BitcoinObserverConfig;
@@ -195,7 +195,7 @@ impl<D: BitcoinObserverDb + ?Sized, R: BitcoinSource> BitcoinObserver<D, R> {
         }
         let first = initial_scan_height(
             &self.params,
-            &self.config,
+            self.config.reorg_safe_depth(),
             self.max_tx_confirmations,
             chain.tip.height,
         )?;
@@ -473,7 +473,7 @@ impl<D: BitcoinObserverDb + ?Sized, R: BitcoinSource> BitcoinObserver<D, R> {
         };
         let first_tracked = initial_scan_height(
             &self.params,
-            &self.config,
+            self.config.reorg_safe_depth(),
             self.max_tx_confirmations,
             tip.height,
         )?;
@@ -541,15 +541,16 @@ fn recognize_deposit_request(
     }
 }
 
-/// Desired first scan height, before clamping the initial anchor to the reorg-safe depth.
-fn initial_scan_height(
+/// Lowest request height a first sync at `tip` would track, before clamping the initial
+/// anchor to the reorg-safe depth.
+pub(crate) fn initial_scan_height(
     params: &BitcoinParams,
-    config: &BitcoinObserverConfig,
+    reorg_safe_depth: NonZeroU32,
     max_tx_confirmations: u64,
     tip: L1Height,
 ) -> Result<L1Height, BitcoinObserverError> {
     let lookback = u64::from(params.recovery_delay())
-        .max(u64::from(config.reorg_safe_depth().get()))
+        .max(u64::from(reorg_safe_depth.get()))
         .checked_add(max_tx_confirmations)
         .ok_or(BitcoinObserverError::LookbackOverflow(max_tx_confirmations))?;
     Ok(params

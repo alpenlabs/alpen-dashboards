@@ -132,17 +132,30 @@ impl BridgeStatusDb for BridgeStatusDbSled {
         }
 
         // Typed transaction inserts request one flush on commit and propagate its error.
-        let result: TransactionResult<(), TypedSledError> = (&self.bridge_deposit_statuses,)
-            .transaction(|(bridge_deposit_statuses,)| {
+        map_tx_result(
+            (&self.bridge_deposit_statuses,).transaction(|(bridge_deposit_statuses,)| {
                 for (outpoint, status) in statuses {
                     bridge_deposit_statuses.insert(outpoint, status)?;
                 }
                 Ok(())
-            });
-        result.map_err(|error| match error {
-            TransactionError::Abort(error) => error.into(),
-            TransactionError::Storage(error) => error.into(),
-        })
+            }),
+        )
+    }
+
+    fn del_bridge_deposit_statuses(&self, outpoints: &[OutPoint]) -> DbResult<()> {
+        if outpoints.is_empty() {
+            return Ok(());
+        }
+
+        // Typed transaction removals request one flush on commit and propagate its error.
+        map_tx_result(
+            (&self.bridge_deposit_statuses,).transaction(|(bridge_deposit_statuses,)| {
+                for outpoint in outpoints {
+                    bridge_deposit_statuses.remove(outpoint)?;
+                }
+                Ok(())
+            }),
+        )
     }
 
     fn put_withdrawal_info(&self, deposit_idx: DepositIdx, info: &WithdrawalInfo) -> DbResult<()> {
@@ -204,6 +217,14 @@ impl BridgeStatusDb for BridgeStatusDbSled {
             .insert(&CURSOR_CELL_KEY, &cursor)?;
         Ok(())
     }
+}
+
+/// Converts a Sled transaction result into a database result.
+fn map_tx_result<T>(result: TransactionResult<T, TypedSledError>) -> DbResult<T> {
+    result.map_err(|error| match error {
+        TransactionError::Abort(error) => error.into(),
+        TransactionError::Storage(error) => error.into(),
+    })
 }
 
 #[cfg(test)]
@@ -371,6 +392,42 @@ mod tests {
     #[test]
     fn bridge_deposit_status_put_updates_only_given_requests_mock() {
         assert_bridge_deposit_status_put_updates_only_given_requests(&MockBridgeStatusDb::default());
+    }
+
+    fn assert_bridge_deposit_status_delete_removes_only_given_requests(db: &impl BridgeStatusDb) {
+        let retired = deposit_request_outpoint(make_txid(1));
+        let kept = deposit_request_outpoint(make_txid(2));
+        db.put_bridge_deposit_statuses(&[
+            (retired, BridgeDepositStatus::Failed),
+            (kept, BridgeDepositStatus::InProgress),
+        ])
+        .expect("save statuses");
+
+        // Deleting one request keeps the other; missing statuses and empty batches are no-ops.
+        let missing = deposit_request_outpoint(make_txid(3));
+        db.del_bridge_deposit_statuses(&[retired, missing])
+            .expect("delete status");
+        db.del_bridge_deposit_statuses(&[]).expect("empty batch");
+        assert_eq!(
+            db.get_status_snapshot()
+                .expect("snapshot")
+                .bridge_deposit_statuses,
+            vec![(kept, BridgeDepositStatus::InProgress)]
+        );
+    }
+
+    #[test]
+    fn bridge_deposit_status_delete_removes_only_given_requests_sled() {
+        assert_bridge_deposit_status_delete_removes_only_given_requests(
+            &BridgeStatusDbSled::open_temporary().expect("open DB"),
+        );
+    }
+
+    #[test]
+    fn bridge_deposit_status_delete_removes_only_given_requests_mock() {
+        assert_bridge_deposit_status_delete_removes_only_given_requests(
+            &MockBridgeStatusDb::default(),
+        );
     }
 
     #[test]

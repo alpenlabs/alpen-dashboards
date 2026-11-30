@@ -1,6 +1,7 @@
 //! Deposit visibility, snapshot consistency and monitoring tests.
 
 use std::{
+    collections::BTreeMap,
     fs,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -234,6 +235,23 @@ impl DepositStatusFixture {
             )
             .await
             .expect("record bridge status");
+    }
+
+    /// Request outpoints with a saved bridge status, after checking storage and cache agree.
+    async fn saved_bridge_statuses(&self) -> Vec<OutPoint> {
+        let stored = self
+            .bridge_monitoring
+            .snapshot()
+            .bridge_deposit_statuses
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        let cached = self
+            .bridge_monitoring
+            .state()
+            .bridge_deposit_statuses()
+            .await;
+        assert_eq!(stored, cached);
+        cached.into_keys().collect()
     }
 }
 
@@ -855,6 +873,8 @@ async fn bridge_only_deposit_uses_node_confirmations() {
         .await
         .expect("bridge-only completion");
     assert_status(&fixture.rows().await[0], DepositStatus::Complete);
+    // A bridge-only status that still determines a visible deposit is kept.
+    assert_eq!(fixture.saved_bridge_statuses().await.len(), 1);
 }
 
 #[tokio::test]
@@ -900,6 +920,67 @@ async fn retired_observer_row_keeps_bridge_reported_status() {
     assert_eq!(rows[0].deposit_request_txid, request.compute_txid());
     assert_eq!(rows[0].deposit_txid, None);
     assert_status(&rows[0], DepositStatus::InProgress);
+    // The deposit is never terminal, so its bridge status is not retired.
+    assert_eq!(
+        fixture.saved_bridge_statuses().await,
+        vec![deposit_request_outpoint(request.compute_txid())]
+    );
+}
+
+#[tokio::test]
+async fn stale_bridge_only_status_is_retired_again_after_late_response() {
+    let mut fixture = DepositStatusFixture::new();
+    let request = fixture.request(0);
+    fixture
+        .bitcoin_observer
+        .bitcoin_source
+        .append(vec![request.clone()]);
+    fixture
+        .bitcoin_observer
+        .bitcoin_source
+        .append_empty(UNSCANNED_HISTORY);
+    fixture.observe().await;
+    fixture
+        .record_bridge_status(&request, BridgeDepositStatus::Failed)
+        .await;
+
+    // The observer does not track the request and the failure is past its visibility window.
+    fixture.publish_deposits().await.expect("stale failure");
+    assert!(fixture.rows().await.is_empty());
+    assert!(fixture.saved_bridge_statuses().await.is_empty());
+
+    // A response already in flight restores the status; the next pass retires it again.
+    fixture
+        .record_bridge_status(&request, BridgeDepositStatus::Failed)
+        .await;
+    assert_eq!(fixture.saved_bridge_statuses().await.len(), 1);
+    fixture.publish_deposits().await.expect("restored failure");
+    assert!(fixture.saved_bridge_statuses().await.is_empty());
+}
+
+#[tokio::test]
+async fn bridge_status_with_observer_row_is_kept_after_expiry() {
+    let mut fixture = DepositStatusFixture::new();
+    let request = fixture.request(0);
+    fixture
+        .bitcoin_observer
+        .bitcoin_source
+        .append(vec![request.clone()]);
+    fixture
+        .record_bridge_status(&request, BridgeDepositStatus::Failed)
+        .await;
+
+    // The deposit is hidden, but the observer still tracks the request, so its status stays.
+    fixture
+        .observe_to(REORG_SAFE_DEPTH + RETENTION as u32)
+        .await;
+    fixture.publish_deposits().await.expect("expired failure");
+    assert!(fixture.rows().await.is_empty());
+    assert!(fixture
+        .bitcoin_observer
+        .observed(deposit_request_outpoint(request.compute_txid()))
+        .is_some());
+    assert_eq!(fixture.saved_bridge_statuses().await.len(), 1);
 }
 
 #[tokio::test]

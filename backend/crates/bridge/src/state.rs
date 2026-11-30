@@ -85,12 +85,39 @@ impl BridgeMonitoringState {
             return Ok(());
         }
 
-        // The monitoring task is the sole writer; readers can use the cache during the flush.
+        // Only the monitoring task records statuses; readers can use the cache during the flush.
         status_db.put_bridge_deposit_statuses(&changed)?;
         self.cache
             .write()
             .await
             .update_bridge_deposit_statuses(&changed);
+        Ok(())
+    }
+
+    /// Deletes retired bridge statuses that still match the values they were retired with.
+    pub(crate) async fn retire_bridge_deposit_statuses(
+        &self,
+        status_db: &(impl BridgeStatusDb + ?Sized),
+        retired: &[(OutPoint, BridgeDepositStatus)],
+    ) -> DbResult<()> {
+        let unchanged = |cache: &BridgeStatusCache| {
+            retired
+                .iter()
+                .filter(|(outpoint, status)| {
+                    cache.bridge_deposit_statuses().get(outpoint) == Some(status)
+                })
+                .map(|(outpoint, _)| *outpoint)
+                .collect::<Vec<_>>()
+        };
+        // A newer status recorded meanwhile is kept; it is reconsidered on a later pass.
+        let outpoints = unchanged(&*self.cache.read().await);
+        if outpoints.is_empty() {
+            return Ok(());
+        }
+        status_db.del_bridge_deposit_statuses(&outpoints)?;
+        let mut cache = self.cache.write().await;
+        let still_unchanged = unchanged(&cache);
+        cache.purge_bridge_deposit_statuses(&still_unchanged);
         Ok(())
     }
 
@@ -575,6 +602,10 @@ mod tests {
             self.inner.put_bridge_deposit_statuses(statuses)
         }
 
+        fn del_bridge_deposit_statuses(&self, outpoints: &[OutPoint]) -> DbResult<()> {
+            self.inner.del_bridge_deposit_statuses(outpoints)
+        }
+
         fn put_withdrawal_info(
             &self,
             deposit_idx: DepositIdx,
@@ -850,6 +881,46 @@ mod tests {
 
         assert!(update.pairings.is_empty());
         assert_eq!(update.cursor, cursor);
+    }
+
+    #[tokio::test]
+    async fn retiring_bridge_status_keeps_newer_status() {
+        let db = MockBridgeStatusDb::default();
+        let state = BridgeMonitoringState::default();
+        let outpoint = deposit_request_outpoint(
+            make_deposit_info(DepositStatus::InProgress).deposit_request_txid,
+        );
+        state
+            .apply_bridge_deposit_status_updates(
+                &db,
+                &[(outpoint, BridgeDepositStatus::InProgress)],
+            )
+            .await
+            .expect("save status");
+
+        // Retirement was decided from an earlier status; the newer one stays.
+        state
+            .retire_bridge_deposit_statuses(&db, &[(outpoint, BridgeDepositStatus::Failed)])
+            .await
+            .expect("skip changed status");
+        assert_eq!(
+            db.get_status_snapshot()
+                .expect("snapshot")
+                .bridge_deposit_statuses,
+            vec![(outpoint, BridgeDepositStatus::InProgress)]
+        );
+
+        // The matching status is removed from storage and the cache.
+        state
+            .retire_bridge_deposit_statuses(&db, &[(outpoint, BridgeDepositStatus::InProgress)])
+            .await
+            .expect("retire status");
+        assert!(db
+            .get_status_snapshot()
+            .expect("snapshot")
+            .bridge_deposit_statuses
+            .is_empty());
+        assert!(state.bridge_deposit_statuses().await.is_empty());
     }
 
     #[tokio::test]

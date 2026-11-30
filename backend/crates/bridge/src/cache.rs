@@ -101,6 +101,12 @@ impl BridgeStatusCache {
             .extend(statuses.iter().copied());
     }
 
+    pub(crate) fn purge_bridge_deposit_statuses(&mut self, outpoints: &[OutPoint]) {
+        for outpoint in outpoints {
+            self.bridge_deposit_statuses.remove(outpoint);
+        }
+    }
+
     pub(crate) fn deposits(&self) -> Vec<DepositInfo> {
         self.deposits.values().copied().collect()
     }

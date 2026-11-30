@@ -106,6 +106,17 @@ impl BridgeStatusDb for MockBridgeStatusDb {
         Ok(())
     }
 
+    fn del_bridge_deposit_statuses(&self, outpoints: &[OutPoint]) -> DbResult<()> {
+        let mut statuses = self
+            .bridge_deposit_statuses
+            .write()
+            .expect("mock bridge_deposit_statuses lock poisoned");
+        for outpoint in outpoints {
+            statuses.remove(outpoint);
+        }
+        Ok(())
+    }
+
     fn put_withdrawal_info(&self, deposit_idx: DepositIdx, info: &WithdrawalInfo) -> DbResult<()> {
         self.withdrawals
             .write()

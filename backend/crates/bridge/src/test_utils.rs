@@ -315,6 +315,10 @@ impl BridgeStatusDb for FailingBridgeDepositStatusDb {
         Ok(())
     }
 
+    fn del_bridge_deposit_statuses(&self, outpoints: &[OutPoint]) -> DbResult<()> {
+        self.inner.del_bridge_deposit_statuses(outpoints)
+    }
+
     fn put_withdrawal_info(&self, deposit_idx: DepositIdx, info: &WithdrawalInfo) -> DbResult<()> {
         self.inner.put_withdrawal_info(deposit_idx, info)
     }

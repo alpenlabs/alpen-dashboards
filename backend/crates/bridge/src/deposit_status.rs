@@ -28,7 +28,7 @@ use crate::{
     l1::{
         deposits::DepositSpend,
         observations::ObservedDeposit,
-        observer::BitcoinObserverStatus,
+        observer::{initial_scan_height, BitcoinObserverError, BitcoinObserverStatus},
         rpc::{
             transaction_confirmations, BitcoinRpcClient, BitcoinRpcError, BitcoinTransactionSource,
         },
@@ -54,6 +54,9 @@ enum DepositStatusError {
         height: L1Height,
         tip: L1Height,
     },
+
+    #[error(transparent)]
+    FirstSyncHeight(#[from] BitcoinObserverError),
 
     #[error(transparent)]
     Rpc(#[from] BitcoinRpcError),
@@ -160,7 +163,14 @@ async fn publish_deposits(
         .last_processed_block
         .ok_or(DepositStatusError::NotReady)?;
     let btc_client = context.btc_client();
+    let first_tracked = initial_scan_height(
+        context.params(),
+        context.bitcoin_observer_config().reorg_safe_depth(),
+        context.config().max_tx_confirmations(),
+        tip.height,
+    )?;
     let mut used_fallback = false;
+    let mut retired = Vec::new();
 
     // Skip requests the observer tracks; its evidence wins even when it hides the deposit.
     for (outpoint, bridge_status) in &bridge_statuses {
@@ -184,14 +194,21 @@ async fn publish_deposits(
             }
             _ => None,
         };
-        if let Some(info) = deposit_info(
+        match deposit_info(
             context,
             outpoint.txid,
             request_confirmations,
             spend,
             Some(bridge_status),
         ) {
-            deposits.insert(*outpoint, info);
+            Some(info) => {
+                deposits.insert(*outpoint, info);
+            }
+            // A hidden status for a request the observer no longer tracks is retired.
+            None if request_height(tip.height, request_confirmations) < first_tracked => {
+                retired.push((*outpoint, *bridge_status));
+            }
+            None => {}
         }
     }
     // All fallback confirmations refer to this observer tip, even if Core has advanced.
@@ -213,6 +230,14 @@ async fn publish_deposits(
         return Err(DepositStatusError::SnapshotChanged);
     }
     context.mark_initial_deposits_published();
+
+    if let Err(error) = context
+        .state()
+        .retire_bridge_deposit_statuses(context.status_db(), &retired)
+        .await
+    {
+        warn!(%error, "failed to retire bridge deposit statuses; will retry next pass");
+    }
     Ok(())
 }
 
@@ -365,6 +390,11 @@ fn deposit_info<B>(
     let visible = confirmations < terminal_at
         || confirmations - terminal_at < context.config().max_tx_confirmations();
     visible.then_some(info)
+}
+
+/// Inclusion height of a transaction with nonzero `confirmations` at `tip`.
+fn request_height(tip: L1Height, confirmations: u64) -> L1Height {
+    L1Height::try_from(confirmations.saturating_sub(1)).map_or(0, |depth| tip.saturating_sub(depth))
 }
 
 /// Confirmations of a transaction included at `height`, counted against the observer tip.

@@ -64,6 +64,11 @@ pub trait BridgeStatusDb: Send + Sync + 'static {
         statuses: &[(OutPoint, BridgeDepositStatus)],
     ) -> DbResult<()>;
 
+    /// Atomically deletes deposit statuses and flushes before returning success.
+    ///
+    /// Missing statuses are ignored. A flush error may occur after the batch has been applied.
+    fn del_bridge_deposit_statuses(&self, outpoints: &[OutPoint]) -> DbResult<()>;
+
     /// Inserts or replaces one withdrawal status row.
     fn put_withdrawal_info(&self, deposit_idx: DepositIdx, info: &WithdrawalInfo) -> DbResult<()>;
 
