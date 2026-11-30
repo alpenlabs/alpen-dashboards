@@ -1421,7 +1421,7 @@ mod tests {
         let mut request = std::pin::pin!(get_bridge_status(Arc::clone(fixture.context())));
         assert!(
             std::future::poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx).is_pending())).await,
-            "request must wait for the first status poll to complete"
+            "request must wait for the first status poll and deposit rows"
         );
 
         let info = make_deposit_info(DepositStatus::Complete);

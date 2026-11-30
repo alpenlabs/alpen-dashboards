@@ -212,6 +212,7 @@ async fn publish_deposits(
     {
         return Err(DepositStatusError::SnapshotChanged);
     }
+    context.mark_initial_deposits_published();
     Ok(())
 }
 

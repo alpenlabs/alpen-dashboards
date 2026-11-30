@@ -674,14 +674,21 @@ async fn deposit_completion_does_not_advance_protocol_pairing() {
 }
 
 #[tokio::test]
-async fn lagging_observation_keeps_previous_view() {
+async fn lagging_observation_keeps_deposits_and_readiness() {
     let mut fixture = DepositStatusFixture::new();
+    fixture
+        .bridge_monitoring
+        .context()
+        .mark_initial_status_poll_completed();
     fixture
         .bitcoin_observer
         .bitcoin_source
         .append(vec![fixture.request(0)]);
     fixture.observe().await;
-    fixture.publish_deposits().await.expect("first view");
+    fixture.publish_deposits().await.expect("first deposits");
+    assert!(fixture.bridge_monitoring.context().is_status_available());
+
+    // Later lag or a failed read keeps the last published deposits and the latched readiness.
     fixture
         .bitcoin_observer_status_tx
         .send_modify(|status| status.caught_up = false);
@@ -690,6 +697,30 @@ async fn lagging_observation_keeps_previous_view() {
         Err(DepositStatusError::NotReady)
     ));
     assert_eq!(fixture.rows().await.len(), 1);
+    assert!(fixture.bridge_monitoring.context().is_status_available());
+}
+
+#[tokio::test]
+async fn empty_caught_up_snapshot_completes_readiness() {
+    let mut fixture = DepositStatusFixture::new();
+    fixture
+        .bridge_monitoring
+        .context()
+        .mark_initial_status_poll_completed();
+    assert!(!fixture.bridge_monitoring.context().is_status_available());
+
+    // A lagging observer publishes nothing, so the API stays unavailable.
+    assert!(matches!(
+        fixture.publish_deposits().await,
+        Err(DepositStatusError::NotReady)
+    ));
+    assert!(!fixture.bridge_monitoring.context().is_status_available());
+
+    // A caught-up chain with no requests is a valid, empty deposit snapshot.
+    fixture.observe().await;
+    fixture.publish_deposits().await.expect("no deposits");
+    assert!(fixture.rows().await.is_empty());
+    assert!(fixture.bridge_monitoring.context().is_status_available());
 }
 
 #[tokio::test]

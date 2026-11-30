@@ -152,7 +152,7 @@ impl<B> BridgeStatusFixture<B> {
             .expect("index withdrawal event");
     }
 
-    /// Seeds deposit rows independently of the bridge polling cursor.
+    /// Publishes deposit rows as the deposit-status task would, independently of bridge polling.
     pub(crate) async fn seed_deposits(&self, deposits: &[DepositInfo]) {
         let bridge_statuses = self.state().bridge_deposit_statuses().await;
         let deposits = deposits
@@ -169,6 +169,7 @@ impl<B> BridgeStatusFixture<B> {
                 .replace_deposits(&bridge_statuses, deposits)
                 .await
         );
+        self.context.mark_initial_deposits_published();
     }
 
     pub(crate) async fn apply_deposit_update(
