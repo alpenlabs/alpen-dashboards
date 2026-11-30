@@ -333,6 +333,10 @@ impl BitcoinObserverDb for ReplayingBitcoinObserverDb {
         self.inner.get_deposits()
     }
 
+    fn del_deposits(&self, outpoints: &[OutPoint], state: &BitcoinObserverState) -> DbResult<()> {
+        self.inner.del_deposits(outpoints, state)
+    }
+
     fn get_block_observations(&self, height: L1Height) -> DbResult<Option<BlockObservations>> {
         self.inner.get_block_observations(height)
     }
@@ -851,6 +855,51 @@ async fn bridge_only_deposit_uses_node_confirmations() {
         .await
         .expect("bridge-only completion");
     assert_status(&fixture.rows().await[0], DepositStatus::Complete);
+}
+
+#[tokio::test]
+async fn retired_observer_row_keeps_bridge_reported_status() {
+    let mut fixture = DepositStatusFixture::new();
+    let request = fixture.request(0);
+    let unmined_deposit = fixture
+        .bitcoin_observer
+        .bridge
+        .make_deposit(&request, TEST_DEPOSIT_INDEX);
+    fixture
+        .bitcoin_observer
+        .bitcoin_source
+        .append(vec![request.clone()]);
+    fixture
+        .record_bridge_status(
+            &request,
+            BridgeDepositStatus::Complete {
+                deposit_txid: unmined_deposit.compute_txid(),
+            },
+        )
+        .await;
+    fixture.observe().await;
+    fixture.publish_deposits().await.expect("observed request");
+    assert_status(&fixture.rows().await[0], DepositStatus::InProgress);
+
+    // Once the request leaves the first-sync window, the observer retires its row.
+    fixture
+        .bitcoin_observer
+        .bitcoin_source
+        .append_empty(UNSCANNED_HISTORY);
+    fixture.observe().await;
+    assert!(fixture.bitcoin_observer.observed_all().is_empty());
+
+    // The bridge fallback derives the same deposit: completion without a mined DT stays in
+    // progress.
+    fixture
+        .publish_deposits()
+        .await
+        .expect("bridge-only request");
+    let rows = fixture.rows().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].deposit_request_txid, request.compute_txid());
+    assert_eq!(rows[0].deposit_txid, None);
+    assert_status(&rows[0], DepositStatus::InProgress);
 }
 
 #[tokio::test]

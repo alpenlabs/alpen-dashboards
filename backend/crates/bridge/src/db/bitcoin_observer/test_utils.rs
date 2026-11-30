@@ -172,6 +172,53 @@ pub(super) fn assert_all_deposits_are_returned(db: &impl BitcoinObserverDb) {
     assert_eq!(rows, expected);
 }
 
+pub(super) fn assert_deleting_deposits_keeps_other_records(db: &impl BitcoinObserverDb) {
+    initialize_observer_state(db);
+    let first = make_block_observations(1, &[0, 1]);
+    db.put_block_observations(&first, &make_state(Some(first.block), 1))
+        .expect("first requests");
+    let second = make_block_observations(2, &[2]);
+    db.put_block_observations(&second, &make_state(Some(second.block), 2))
+        .expect("second request");
+    let retired = first.requests[0].outpoint();
+    let mut kept = vec![first.requests[1].outpoint(), second.requests[0].outpoint()];
+    kept.sort();
+    let manifests = snapshot(db, &[1, 2]).observations;
+    let state = make_state(Some(second.block), 3);
+
+    // Retire one row; the other rows, all manifests and the supplied state are kept.
+    db.del_deposits(&[retired], &state).expect("delete deposit");
+    assert_eq!(db.get_deposit(retired).expect("retired row"), None);
+    assert_eq!(
+        sorted_deposits(db)
+            .iter()
+            .map(ObservedDeposit::outpoint)
+            .collect::<Vec<_>>(),
+        kept
+    );
+    assert_eq!(snapshot(db, &[1, 2]).observations, manifests);
+    assert_eq!(db.get_observer_state().expect("stored state"), Some(state));
+}
+
+pub(super) fn assert_missing_deposit_aborts_deletion(db: &impl BitcoinObserverDb) {
+    initialize_observer_state(db);
+    let block = make_block_observations(1, &[0]);
+    db.put_block_observations(&block, &make_state(Some(block.block), 1))
+        .expect("request");
+    let existing = block.requests[0].outpoint();
+    let missing = OutPoint::new(existing.txid, DRT_OUTPUT_INDEX as u32 + 1);
+    let before = snapshot(db, &[1]);
+
+    // A missing row rejects the whole deletion, including rows listed before it.
+    assert!(matches!(
+        db.del_deposits(&[existing, missing], &make_state(Some(block.block), 2)),
+        Err(DbError::BitcoinObserverConsistency(
+            BitcoinObserverConsistencyError::MissingRequest(outpoint)
+        )) if outpoint == missing
+    ));
+    assert_eq!(snapshot(db, &[1]), before);
+}
+
 pub(super) fn assert_empty_blocks_are_reversible(db: &impl BitcoinObserverDb) {
     initialize_observer_state(db);
     let block = make_block_observations(1, &[]);

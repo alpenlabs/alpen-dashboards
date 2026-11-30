@@ -107,6 +107,11 @@ pub trait BitcoinObserverDb: Send + Sync + 'static {
     /// Returns all stored deposit rows in unspecified order.
     fn get_deposits(&self) -> DbResult<Vec<ObservedDeposit>>;
 
+    /// Atomically deletes the given deposit rows and stores state.
+    ///
+    /// A missing row returns an error and leaves all records unchanged.
+    fn del_deposits(&self, outpoints: &[OutPoint], state: &BitcoinObserverState) -> DbResult<()>;
+
     /// Returns the observations stored at a Bitcoin block height.
     fn get_block_observations(&self, height: L1Height) -> DbResult<Option<BlockObservations>>;
 

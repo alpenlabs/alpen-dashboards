@@ -103,6 +103,22 @@ impl BitcoinObserverDb for BitcoinObserverDbSled {
             .collect()
     }
 
+    fn del_deposits(&self, outpoints: &[OutPoint], state: &BitcoinObserverState) -> DbResult<()> {
+        map_tx_result((&self.observer_state, &self.deposits).transaction(
+            |(observer_state, deposits)| {
+                for outpoint in outpoints {
+                    if deposits.take(outpoint)?.is_none() {
+                        return abort_tx(BitcoinObserverConsistencyError::MissingRequest(
+                            *outpoint,
+                        ));
+                    }
+                }
+                observer_state.insert(&OBSERVER_STATE_KEY, state)?;
+                Ok(())
+            },
+        ))
+    }
+
     fn get_block_observations(&self, height: L1Height) -> DbResult<Option<BlockObservations>> {
         Ok(self.observations.get(&height)?)
     }
@@ -221,11 +237,12 @@ mod tests {
         db::bitcoin_observer::{
             mock::MockBitcoinObserverDb,
             test_utils::{
-                assert_all_deposits_are_returned, assert_duplicate_requests_abort_the_block,
-                assert_duplicate_spends_abort_the_block, assert_empty_blocks_are_reversible,
-                assert_existing_manifest_is_rejected, assert_existing_requests_abort_the_block,
-                assert_existing_spend_aborts_the_block, assert_later_spend_prevents_revert,
-                assert_mismatched_request_aborts_revert, assert_mismatched_spend_aborts_revert,
+                assert_all_deposits_are_returned, assert_deleting_deposits_keeps_other_records,
+                assert_duplicate_requests_abort_the_block, assert_duplicate_spends_abort_the_block,
+                assert_empty_blocks_are_reversible, assert_existing_manifest_is_rejected,
+                assert_existing_requests_abort_the_block, assert_existing_spend_aborts_the_block,
+                assert_later_spend_prevents_revert, assert_mismatched_request_aborts_revert,
+                assert_mismatched_spend_aborts_revert, assert_missing_deposit_aborts_deletion,
                 assert_missing_manifest_leaves_state_unchanged,
                 assert_missing_request_aborts_revert,
                 assert_missing_spent_request_aborts_the_block,
@@ -257,6 +274,18 @@ mod tests {
             fn observer_db_returns_all_deposits() {
                 let db = $setup;
                 assert_all_deposits_are_returned(&db);
+            }
+
+            #[test]
+            fn observer_db_deletes_deposits_and_keeps_other_records() {
+                let db = $setup;
+                assert_deleting_deposits_keeps_other_records(&db);
+            }
+
+            #[test]
+            fn observer_db_rejects_deleting_missing_deposit() {
+                let db = $setup;
+                assert_missing_deposit_aborts_deletion(&db);
             }
 
             #[test]

@@ -76,6 +76,22 @@ impl BitcoinObserverDb for MockBitcoinObserverDb {
             .collect())
     }
 
+    fn del_deposits(&self, outpoints: &[OutPoint], state: &BitcoinObserverState) -> DbResult<()> {
+        let mut store = self.store.write().expect("mock store");
+        // Validate every row before deleting any, so a rejection leaves the store unchanged.
+        if let Some(missing) = outpoints
+            .iter()
+            .find(|outpoint| !store.rows.contains_key(outpoint))
+        {
+            return Err(BitcoinObserverConsistencyError::MissingRequest(*missing).into());
+        }
+        for outpoint in outpoints {
+            store.rows.remove(outpoint);
+        }
+        store.state = Some(state.clone());
+        Ok(())
+    }
+
     fn get_block_observations(&self, height: L1Height) -> DbResult<Option<BlockObservations>> {
         Ok(self
             .store

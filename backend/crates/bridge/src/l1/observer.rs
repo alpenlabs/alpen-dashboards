@@ -16,7 +16,8 @@ use tracing::{debug, warn};
 use super::{
     deposits::{DepositParser, DepositSpend},
     observations::{
-        BlockDepositSpend, BlockObservations, ObservedDepositRequest, TransactionInclusion,
+        BlockDepositSpend, BlockObservations, ObservedDeposit, ObservedDepositRequest,
+        TransactionInclusion,
     },
     params::BitcoinParams,
     rpc::{BitcoinChainInfo, BitcoinRpcError, BitcoinSource},
@@ -171,6 +172,7 @@ impl<D: BitcoinObserverDb + ?Sized, R: BitcoinSource> BitcoinObserver<D, R> {
         self.scan_batch(&mut state, &chain).await?;
         self.ensure_chain_tip(&chain).await?;
         self.prune(&state)?;
+        self.retire_deposits(&mut state)?;
         self.status.caught_up = state.last_processed_block == Some(chain.tip);
         Ok(())
     }
@@ -456,6 +458,67 @@ impl<D: BitcoinObserverDb + ?Sized, R: BitcoinSource> BitcoinObserver<D, R> {
             }
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// Retires deposit rows that a fresh first sync at the stored tip would not hold.
+    ///
+    /// The observer is the store's only writer, so retiring between its own batches never
+    /// races with a block that is spending or reverting the same row.
+    fn retire_deposits(
+        &mut self,
+        state: &mut BitcoinObserverState,
+    ) -> Result<(), BitcoinObserverError> {
+        let Some(tip) = state.last_processed_block else {
+            return Ok(());
+        };
+        let first_tracked = initial_scan_height(
+            &self.params,
+            &self.config,
+            self.max_tx_confirmations,
+            tip.height,
+        )?;
+        let mut retired = Vec::new();
+        for deposit in self.db.get_deposits()? {
+            if deposit.request.inclusion.block.height < first_tracked
+                && !self.has_retained_manifest(&deposit)?
+            {
+                retired.push(deposit.outpoint());
+            }
+        }
+        if retired.is_empty() {
+            return Ok(());
+        }
+
+        let next = next_state(state, state.last_processed_block)?;
+        match self.db.del_deposits(&retired, &next) {
+            Ok(()) => {
+                *state = next;
+                self.record_progress(state);
+                Ok(())
+            }
+            Err(error) if error.is_io() => {
+                warn!(%error, "failed to retire Bitcoin deposit rows; will retry next poll");
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Whether a stored manifest can still revert this row's request or spend.
+    fn has_retained_manifest(
+        &self,
+        deposit: &ObservedDeposit,
+    ) -> Result<bool, BitcoinObserverError> {
+        let spend_height = deposit
+            .spend
+            .as_ref()
+            .map(|spend| spend.inclusion.block.height);
+        for height in std::iter::once(deposit.request.inclusion.block.height).chain(spend_height) {
+            if self.db.get_block_observations(height)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 

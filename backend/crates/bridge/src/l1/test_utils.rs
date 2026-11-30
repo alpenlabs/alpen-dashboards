@@ -533,6 +533,7 @@ pub(crate) struct FailingBitcoinObserverDb {
 struct ObserverDbFaults {
     block_write: Option<BlockWriteFailure>,
     prune: bool,
+    deposit_deletion: bool,
     missing_state: bool,
 }
 
@@ -551,6 +552,12 @@ impl FailingBitcoinObserverDb {
         faults.prune = true;
     }
 
+    pub(crate) fn fail_deposit_deletion(&self) {
+        let mut faults = self.faults.lock().expect("DB faults");
+        assert!(!faults.deposit_deletion, "unconsumed deletion fault");
+        faults.deposit_deletion = true;
+    }
+
     /// Simulates state disappearing after initialization without modifying the shared mock.
     pub(crate) fn hide_state_once(&self) {
         self.faults.lock().expect("DB faults").missing_state = true;
@@ -558,7 +565,12 @@ impl FailingBitcoinObserverDb {
 
     pub(crate) fn assert_faults_consumed(&self) {
         let faults = self.faults.lock().expect("DB faults");
-        assert!(faults.block_write.is_none() && !faults.prune && !faults.missing_state);
+        assert!(
+            faults.block_write.is_none()
+                && !faults.prune
+                && !faults.deposit_deletion
+                && !faults.missing_state
+        );
     }
 }
 
@@ -580,6 +592,13 @@ impl BitcoinObserverDb for FailingBitcoinObserverDb {
 
     fn get_deposits(&self) -> DbResult<Vec<ObservedDeposit>> {
         self.inner.get_deposits()
+    }
+
+    fn del_deposits(&self, outpoints: &[OutPoint], state: &BitcoinObserverState) -> DbResult<()> {
+        if std::mem::take(&mut self.faults.lock().expect("DB faults").deposit_deletion) {
+            return Err(make_db_io_error());
+        }
+        self.inner.del_deposits(outpoints, state)
     }
 
     fn get_block_observations(&self, height: L1Height) -> DbResult<Option<BlockObservations>> {
