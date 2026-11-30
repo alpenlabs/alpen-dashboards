@@ -415,7 +415,7 @@ async fn get_deposit_info_updates(
                 });
                 continue;
             }
-            DepositStatus::Failed => deposit_info.deposit_request_txid,
+            DepositStatus::Reclaimable => deposit_info.deposit_request_txid,
             DepositStatus::Complete => deposit_info
                 .deposit_txid
                 .unwrap_or(deposit_info.deposit_request_txid),

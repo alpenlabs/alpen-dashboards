@@ -17,8 +17,8 @@ use crate::types::{
 pub enum BridgeDepositStatus {
     /// The bridge is processing the deposit request.
     InProgress,
-    /// The bridge reported that the deposit failed.
-    Failed,
+    /// The bridge reported that the deposit failed, so the user can reclaim it.
+    Reclaimable,
     /// The bridge reported a completed deposit.
     Complete {
         /// Transaction ID of the deposit reported by the bridge.
@@ -30,7 +30,7 @@ impl From<&RpcDepositStatus> for BridgeDepositStatus {
     fn from(status: &RpcDepositStatus) -> Self {
         match status {
             RpcDepositStatus::InProgress => Self::InProgress,
-            RpcDepositStatus::Failed { .. } => Self::Failed,
+            RpcDepositStatus::Failed { .. } => Self::Reclaimable,
             RpcDepositStatus::Complete { deposit_txid } => Self::Complete {
                 deposit_txid: *deposit_txid,
             },

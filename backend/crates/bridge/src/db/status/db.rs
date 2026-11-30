@@ -358,14 +358,14 @@ mod tests {
         let second = deposit_request_outpoint(make_txid(2));
         db.put_bridge_deposit_statuses(&[
             (first, BridgeDepositStatus::InProgress),
-            (second, BridgeDepositStatus::Failed),
+            (second, BridgeDepositStatus::Reclaimable),
         ])
         .expect("save statuses");
         assert_eq!(
             sorted_bridge_deposit_statuses(db),
             vec![
                 (first, BridgeDepositStatus::InProgress),
-                (second, BridgeDepositStatus::Failed)
+                (second, BridgeDepositStatus::Reclaimable)
             ]
         );
 
@@ -378,7 +378,10 @@ mod tests {
         db.put_bridge_deposit_statuses(&[]).expect("empty batch");
         assert_eq!(
             sorted_bridge_deposit_statuses(db),
-            vec![(first, complete), (second, BridgeDepositStatus::Failed)]
+            vec![
+                (first, complete),
+                (second, BridgeDepositStatus::Reclaimable)
+            ]
         );
     }
 
@@ -398,7 +401,7 @@ mod tests {
         let retired = deposit_request_outpoint(make_txid(1));
         let kept = deposit_request_outpoint(make_txid(2));
         db.put_bridge_deposit_statuses(&[
-            (retired, BridgeDepositStatus::Failed),
+            (retired, BridgeDepositStatus::Reclaimable),
             (kept, BridgeDepositStatus::InProgress),
         ])
         .expect("save statuses");
@@ -475,7 +478,7 @@ mod tests {
             ),
             (
                 deposit_request_outpoint(make_txid(2)),
-                BridgeDepositStatus::Failed,
+                BridgeDepositStatus::Reclaimable,
             ),
             (
                 deposit_request_outpoint(make_txid(3)),

@@ -163,7 +163,7 @@ impl BridgeMonitoringState {
             .filter(|update| {
                 matches!(
                     update.info.status,
-                    DepositStatus::Failed | DepositStatus::Complete
+                    DepositStatus::Reclaimable | DepositStatus::Complete
                 ) && has_reached_confirmation_cutoff(update.confirmations, max_confirmations)
             })
             .map(|update| update.deposit_idx)
@@ -545,7 +545,7 @@ fn plan_withdrawal_pairings(
                     next_withdrawal_seq,
                 };
             }
-            Some(DepositStatus::Failed) => {
+            Some(DepositStatus::Reclaimable) => {
                 let Some(next_deposit_idx) = next_cursor.next_deposit_idx.checked_add(1) else {
                     break;
                 };
@@ -828,7 +828,7 @@ mod tests {
     fn withdrawal_pairing_planner_skips_failed_deposits() {
         // A failed deposit advances the deposit cursor without consuming a withdrawal request.
         let deposit_infos = make_deposit_infos(&[
-            (0, DepositStatus::Failed),
+            (0, DepositStatus::Reclaimable),
             (1, DepositStatus::Complete),
             (2, DepositStatus::Complete),
         ]);
@@ -900,7 +900,7 @@ mod tests {
 
         // Retirement was decided from an earlier status; the newer one stays.
         state
-            .retire_bridge_deposit_statuses(&db, &[(outpoint, BridgeDepositStatus::Failed)])
+            .retire_bridge_deposit_statuses(&db, &[(outpoint, BridgeDepositStatus::Reclaimable)])
             .await
             .expect("skip changed status");
         assert_eq!(
@@ -948,7 +948,10 @@ mod tests {
         assert_eq!(db.writes(), 1);
 
         state
-            .apply_bridge_deposit_status_updates(&db, &[(outpoint, BridgeDepositStatus::Failed)])
+            .apply_bridge_deposit_status_updates(
+                &db,
+                &[(outpoint, BridgeDepositStatus::Reclaimable)],
+            )
             .await
             .expect("save changed status");
         assert_eq!(db.writes(), 2);
@@ -959,7 +962,7 @@ mod tests {
                 .await
                 .bridge_deposit_statuses()
                 .get(&outpoint),
-            Some(&BridgeDepositStatus::Failed)
+            Some(&BridgeDepositStatus::Reclaimable)
         );
     }
 
@@ -981,7 +984,10 @@ mod tests {
         // A failed write must leave readers seeing the last persisted status.
         db.fail_next_write(BridgeDepositStatusWriteFailure::BeforeWrite);
         assert!(state
-            .apply_bridge_deposit_status_updates(&db, &[(outpoint, BridgeDepositStatus::Failed)])
+            .apply_bridge_deposit_status_updates(
+                &db,
+                &[(outpoint, BridgeDepositStatus::Reclaimable)]
+            )
             .await
             .is_err());
         assert_eq!(
@@ -1005,9 +1011,10 @@ mod tests {
     async fn bridge_deposit_status_retry_handles_applied_write_error() {
         let db = FailingBridgeDepositStatusDb::default();
         let state = BridgeMonitoringState::default();
-        let outpoint =
-            deposit_request_outpoint(make_deposit_info(DepositStatus::Failed).deposit_request_txid);
-        let statuses = [(outpoint, BridgeDepositStatus::Failed)];
+        let outpoint = deposit_request_outpoint(
+            make_deposit_info(DepositStatus::Reclaimable).deposit_request_txid,
+        );
+        let statuses = [(outpoint, BridgeDepositStatus::Reclaimable)];
 
         // Model a flush error after the transaction applied: storage may contain the new status,
         // but the cache must wait for a successful write before publishing it.
@@ -1041,14 +1048,14 @@ mod tests {
                 .await
                 .bridge_deposit_statuses()
                 .get(&outpoint),
-            Some(&BridgeDepositStatus::Failed)
+            Some(&BridgeDepositStatus::Reclaimable)
         );
     }
 
     #[tokio::test]
     async fn bridge_deposit_statuses_survive_restart_after_cursor_advance() {
         let path = make_unique_db_path("bridge_deposit_statuses_restart");
-        let info = make_deposit_info(DepositStatus::Failed);
+        let info = make_deposit_info(DepositStatus::Reclaimable);
         let outpoint = deposit_request_outpoint(info.deposit_request_txid);
         {
             let fixture =
@@ -1057,7 +1064,7 @@ mod tests {
                 .state()
                 .apply_bridge_deposit_status_updates(
                     fixture.status_db(),
-                    &[(outpoint, BridgeDepositStatus::Failed)],
+                    &[(outpoint, BridgeDepositStatus::Reclaimable)],
                 )
                 .await
                 .expect("save bridge failure");
@@ -1081,7 +1088,7 @@ mod tests {
                     .await
                     .bridge_deposit_statuses()
                     .get(&outpoint),
-                Some(&BridgeDepositStatus::Failed)
+                Some(&BridgeDepositStatus::Reclaimable)
             );
         }
         std::fs::remove_dir_all(path).expect("remove test DB");
@@ -1476,7 +1483,7 @@ mod tests {
     async fn withdrawal_pairings_persist_cursor_when_skipping_failed_deposits() {
         // Skip a failed deposit without consuming or persisting a withdrawal pairing.
         let fixture = BridgeStatusFixture::default();
-        let failed_deposit_infos = make_deposit_infos(&[(0, DepositStatus::Failed)]);
+        let failed_deposit_infos = make_deposit_infos(&[(0, DepositStatus::Reclaimable)]);
 
         let pairings = fixture
             .advance_withdrawal_pairings(&[0], &failed_deposit_infos, &[])

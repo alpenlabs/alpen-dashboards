@@ -473,7 +473,7 @@ async fn bridge_failure_expires_from_request_confirmation_anchor() {
         .bitcoin_source
         .append(vec![request.clone()]);
     fixture
-        .record_bridge_status(&request, BridgeDepositStatus::Failed)
+        .record_bridge_status(&request, BridgeDepositStatus::Reclaimable)
         .await;
     for (confirmations, visible) in [(1, true), (6, true), (11, true), (12, false)] {
         let current = fixture
@@ -495,7 +495,7 @@ async fn bridge_failure_expires_from_request_confirmation_anchor() {
         let rows = fixture.rows().await;
         assert_eq!(rows.len(), usize::from(visible));
         if visible {
-            assert_status(&rows[0], DepositStatus::Failed);
+            assert_status(&rows[0], DepositStatus::Reclaimable);
         }
     }
 }
@@ -521,7 +521,7 @@ async fn silent_bridge_request_becomes_reclaimable_at_recovery_delay() {
     fixture.bitcoin_observer.bitcoin_source.append_empty(1);
     fixture.observe().await;
     fixture.publish_deposits().await.expect("at recovery delay");
-    assert_status(&fixture.rows().await[0], DepositStatus::Failed);
+    assert_status(&fixture.rows().await[0], DepositStatus::Reclaimable);
 
     fixture
         .bitcoin_observer
@@ -553,7 +553,7 @@ async fn bridge_in_progress_does_not_prevent_recovery_override() {
         .append_empty(u32::from(OBSERVER_RECOVERY_DELAY) - 1);
     fixture.observe().await;
     fixture.publish_deposits().await.expect("recovery override");
-    assert_status(&fixture.rows().await[0], DepositStatus::Failed);
+    assert_status(&fixture.rows().await[0], DepositStatus::Reclaimable);
 }
 
 #[tokio::test]
@@ -604,11 +604,11 @@ async fn mined_deposit_overrides_bridge_failure() {
         .bitcoin_source
         .append(vec![request.clone()]);
     fixture
-        .record_bridge_status(&request, BridgeDepositStatus::Failed)
+        .record_bridge_status(&request, BridgeDepositStatus::Reclaimable)
         .await;
     fixture.observe().await;
     fixture.publish_deposits().await.expect("bridge failure");
-    assert_status(&fixture.rows().await[0], DepositStatus::Failed);
+    assert_status(&fixture.rows().await[0], DepositStatus::Reclaimable);
 
     fixture
         .bitcoin_observer
@@ -663,7 +663,7 @@ async fn reclaim_hides_request_and_rollback_restores_it() {
     fixture.bitcoin_observer.bitcoin_source.append_empty(1);
     fixture.observe().await;
     fixture.publish_deposits().await.expect("reclaim orphaned");
-    assert_status(&fixture.rows().await[0], DepositStatus::Failed);
+    assert_status(&fixture.rows().await[0], DepositStatus::Reclaimable);
 }
 
 #[tokio::test]
@@ -796,7 +796,7 @@ async fn rescan_to_same_tip_during_read_keeps_previous_view() {
         .expect("replacement state") = Some(rescanned);
     // A new bridge answer would change the deposit if this read were published.
     fixture
-        .record_bridge_status(&request, BridgeDepositStatus::Failed)
+        .record_bridge_status(&request, BridgeDepositStatus::Reclaimable)
         .await;
 
     assert!(matches!(
@@ -944,7 +944,7 @@ async fn stale_bridge_only_status_is_retired_again_after_late_response() {
         .append_empty(UNSCANNED_HISTORY);
     fixture.observe().await;
     fixture
-        .record_bridge_status(&request, BridgeDepositStatus::Failed)
+        .record_bridge_status(&request, BridgeDepositStatus::Reclaimable)
         .await;
 
     // The observer does not track the request and the failure is past its visibility window.
@@ -954,7 +954,7 @@ async fn stale_bridge_only_status_is_retired_again_after_late_response() {
 
     // A response already in flight restores the status; the next pass retires it again.
     fixture
-        .record_bridge_status(&request, BridgeDepositStatus::Failed)
+        .record_bridge_status(&request, BridgeDepositStatus::Reclaimable)
         .await;
     assert_eq!(fixture.saved_bridge_statuses().await.len(), 1);
     fixture.publish_deposits().await.expect("restored failure");
@@ -970,7 +970,7 @@ async fn bridge_status_with_observer_row_is_kept_after_expiry() {
         .bitcoin_source
         .append(vec![request.clone()]);
     fixture
-        .record_bridge_status(&request, BridgeDepositStatus::Failed)
+        .record_bridge_status(&request, BridgeDepositStatus::Reclaimable)
         .await;
 
     // The deposit is hidden, but the observer still tracks the request, so its status stays.
@@ -1015,14 +1015,14 @@ async fn persisted_bridge_failure_survives_restart() {
         .bitcoin_source
         .append(vec![request.clone()]);
     fixture
-        .record_bridge_status(&request, BridgeDepositStatus::Failed)
+        .record_bridge_status(&request, BridgeDepositStatus::Reclaimable)
         .await;
     // Rebuild monitoring state from persisted records, as after a backend restart.
     fixture.restart_bridge_monitoring();
 
     fixture.observe_to(REORG_SAFE_DEPTH).await;
     fixture.publish_deposits().await.expect("restored failure");
-    assert_status(&fixture.rows().await[0], DepositStatus::Failed);
+    assert_status(&fixture.rows().await[0], DepositStatus::Reclaimable);
 
     fixture
         .observe_to(REORG_SAFE_DEPTH + RETENTION as u32)
@@ -1058,7 +1058,7 @@ async fn one_deposit_expires_while_another_remains() {
     let rows = fixture.rows().await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].deposit_request_txid, silent.compute_txid());
-    assert_status(&rows[0], DepositStatus::Failed);
+    assert_status(&rows[0], DepositStatus::Reclaimable);
 }
 
 #[tokio::test]
@@ -1222,12 +1222,12 @@ async fn task_applies_changed_bridge_status_at_unchanged_tip() {
 
     // No block or observer progress follows; the periodic refresh applies the new answer.
     fixture
-        .record_bridge_status(&request, BridgeDepositStatus::Failed)
+        .record_bridge_status(&request, BridgeDepositStatus::Reclaimable)
         .await;
     let rows = fixture
         .wait_for_rows(|rows| {
             rows.first()
-                .is_some_and(|row| matches!(row.status, DepositStatus::Failed))
+                .is_some_and(|row| matches!(row.status, DepositStatus::Reclaimable))
         })
         .await;
     assert_eq!(rows.len(), 1);
@@ -1241,7 +1241,7 @@ fn maximum_retention_does_not_overflow() {
             .with_deposit_max_tx_confirmations(u64::MAX),
     );
     let row = fixture
-        .deposit_info(u64::MAX, None, Some(&BridgeDepositStatus::Failed))
+        .deposit_info(u64::MAX, None, Some(&BridgeDepositStatus::Reclaimable))
         .expect("retention has not elapsed");
-    assert_status(&row, DepositStatus::Failed);
+    assert_status(&row, DepositStatus::Reclaimable);
 }

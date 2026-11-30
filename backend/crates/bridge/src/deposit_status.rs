@@ -371,8 +371,8 @@ fn deposit_info<B>(
             (confirmations, depth)
         }
         None => match bridge_status {
-            Some(BridgeDepositStatus::Failed) => {
-                info.status = DepositStatus::Failed;
+            Some(BridgeDepositStatus::Reclaimable) => {
+                info.status = DepositStatus::Reclaimable;
                 (request_confirmations, depth)
             }
             Some(BridgeDepositStatus::Complete { .. }) => return Some(info),
@@ -381,7 +381,7 @@ fn deposit_info<B>(
                 if request_confirmations < recovery_delay {
                     return Some(info);
                 }
-                info.status = DepositStatus::Failed;
+                info.status = DepositStatus::Reclaimable;
                 (request_confirmations, recovery_delay)
             }
         },
