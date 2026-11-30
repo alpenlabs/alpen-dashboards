@@ -74,7 +74,7 @@ pub(crate) enum BitcoinObserverError {
     #[error("Bitcoin observation revision {revision} overflows when adding {increments}")]
     RevisionOverflow { revision: u64, increments: u64 },
 
-    #[error("first-sync lookback overflows with max_tx_confirmations {0}")]
+    #[error("first-sync lookback overflows with deposit_max_tx_confirmations {0}")]
     LookbackOverflow(u64),
 
     #[error("stored deposit request {outpoint} does not validate under its inclusion parameters")]
@@ -114,7 +114,7 @@ pub(crate) struct BitcoinObserver<D: ?Sized, R> {
     btc_client: Arc<R>,
     params: Arc<BitcoinParams>,
     config: BitcoinObserverConfig,
-    max_tx_confirmations: u64,
+    deposit_max_tx_confirmations: u64,
     metadata_checked: bool,
     status: BitcoinObserverStatus,
 }
@@ -125,14 +125,14 @@ impl<D: ?Sized, R> BitcoinObserver<D, R> {
         btc_client: Arc<R>,
         params: Arc<BitcoinParams>,
         config: BitcoinObserverConfig,
-        max_tx_confirmations: u64,
+        deposit_max_tx_confirmations: u64,
     ) -> Self {
         Self {
             db,
             btc_client,
             params,
             config,
-            max_tx_confirmations,
+            deposit_max_tx_confirmations,
             metadata_checked: false,
             status: BitcoinObserverStatus::default(),
         }
@@ -196,7 +196,7 @@ impl<D: BitcoinObserverDb + ?Sized, R: BitcoinSource> BitcoinObserver<D, R> {
         let first = initial_scan_height(
             &self.params,
             self.config.reorg_safe_depth(),
-            self.max_tx_confirmations,
+            self.deposit_max_tx_confirmations,
             chain.tip.height,
         )?;
         let anchor_height = initial_anchor_height(
@@ -474,7 +474,7 @@ impl<D: BitcoinObserverDb + ?Sized, R: BitcoinSource> BitcoinObserver<D, R> {
         let first_tracked = initial_scan_height(
             &self.params,
             self.config.reorg_safe_depth(),
-            self.max_tx_confirmations,
+            self.deposit_max_tx_confirmations,
             tip.height,
         )?;
         let mut retired = Vec::new();
@@ -546,13 +546,15 @@ fn recognize_deposit_request(
 pub(crate) fn initial_scan_height(
     params: &BitcoinParams,
     reorg_safe_depth: NonZeroU32,
-    max_tx_confirmations: u64,
+    deposit_max_tx_confirmations: u64,
     tip: L1Height,
 ) -> Result<L1Height, BitcoinObserverError> {
     let lookback = u64::from(params.recovery_delay())
         .max(u64::from(reorg_safe_depth.get()))
-        .checked_add(max_tx_confirmations)
-        .ok_or(BitcoinObserverError::LookbackOverflow(max_tx_confirmations))?;
+        .checked_add(deposit_max_tx_confirmations)
+        .ok_or(BitcoinObserverError::LookbackOverflow(
+            deposit_max_tx_confirmations,
+        ))?;
     Ok(params
         .genesis_height()
         .max(u64::from(tip).saturating_sub(lookback) as L1Height))

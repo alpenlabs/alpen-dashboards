@@ -166,7 +166,7 @@ async fn publish_deposits(
     let first_tracked = initial_scan_height(
         context.params(),
         context.bitcoin_observer_config().reorg_safe_depth(),
-        context.config().max_tx_confirmations(),
+        context.config().deposit_max_tx_confirmations(),
         tip.height,
     )?;
     let mut used_fallback = false;
@@ -388,7 +388,7 @@ fn deposit_info<B>(
     };
     // Subtract rather than add, so a large retention setting cannot overflow.
     let visible = confirmations < terminal_at
-        || confirmations - terminal_at < context.config().max_tx_confirmations();
+        || confirmations - terminal_at < context.config().deposit_max_tx_confirmations();
     visible.then_some(info)
 }
 

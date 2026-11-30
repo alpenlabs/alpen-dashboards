@@ -166,7 +166,7 @@ impl<B> BridgeMonitoringContext<B> {
             Arc::clone(&self.btc_client),
             Arc::clone(&self.params),
             self.bitcoin_observer_config.clone(),
-            self.config.max_tx_confirmations(),
+            self.config.deposit_max_tx_confirmations(),
         )
     }
 }

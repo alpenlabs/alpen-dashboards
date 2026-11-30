@@ -7,6 +7,9 @@ use crate::retry::RequestRetryConfig;
 /// Default timeout for Esplora HTTP requests in seconds.
 const DEFAULT_ESPLORA_REQUEST_TIMEOUT_S: u64 = 5;
 
+/// Default confirmation cutoff for terminal deposit rows.
+const DEFAULT_DEPOSIT_MAX_TX_CONFIRMATIONS: u64 = 12;
+
 /// Default time a bridge status request waits for the first poll and deposit rows.
 const DEFAULT_BRIDGE_INITIAL_STATUS_WAIT_TIMEOUT_S: u64 = 30;
 
@@ -16,6 +19,10 @@ const DEFAULT_WITHDRAWAL_PAIRING_BATCH_SIZE: usize = 1_000;
 
 fn default_esplora_request_timeout_s() -> u64 {
     DEFAULT_ESPLORA_REQUEST_TIMEOUT_S
+}
+
+fn default_deposit_max_tx_confirmations() -> u64 {
+    DEFAULT_DEPOSIT_MAX_TX_CONFIRMATIONS
 }
 
 fn default_bridge_initial_status_wait_timeout_s() -> u64 {
@@ -36,10 +43,15 @@ pub struct BridgeMonitoringConfig {
     #[serde(default = "default_esplora_request_timeout_s")]
     esplora_request_timeout_s: u64,
 
-    /// Confirmation cutoff for terminal rows in bridge status.
+    /// Confirmation cutoff for terminal withdrawal and reimbursement rows.
     /// Rows with known confirmations below the cutoff are included; reaching it
     /// permits purging and cursor progress.
     max_tx_confirmations: u64,
+
+    /// Confirmation cutoff for terminal deposit rows, counted from the confirmation
+    /// at which a deposit became terminal.
+    #[serde(default = "default_deposit_max_tx_confirmations")]
+    deposit_max_tx_confirmations: u64,
 
     /// Bridge status refetch interval in seconds
     status_refetch_interval_s: u64,
@@ -79,6 +91,10 @@ impl BridgeMonitoringConfig {
         self.max_tx_confirmations
     }
 
+    pub fn deposit_max_tx_confirmations(&self) -> u64 {
+        self.deposit_max_tx_confirmations
+    }
+
     pub fn status_refetch_interval(&self) -> u64 {
         self.status_refetch_interval_s
     }
@@ -92,8 +108,8 @@ impl BridgeMonitoringConfig {
     }
 
     #[cfg(any(test, feature = "test-utils"))]
-    pub fn with_max_tx_confirmations(mut self, max_tx_confirmations: u64) -> Self {
-        self.max_tx_confirmations = max_tx_confirmations;
+    pub fn with_deposit_max_tx_confirmations(mut self, deposit_max_tx_confirmations: u64) -> Self {
+        self.deposit_max_tx_confirmations = deposit_max_tx_confirmations;
         self
     }
 
@@ -266,6 +282,27 @@ mod tests {
         let restored: BridgeMonitoringConfig =
             toml::from_str(&serialized).expect("restore bridge config");
         assert_eq!(restored, config);
+    }
+
+    #[test]
+    fn deposit_retention_is_separate_from_other_terminal_rows() {
+        // Deposits default to their own cutoff; other terminal rows keep the configured one.
+        let config = make_config_with_retry("");
+        assert_eq!(config.max_tx_confirmations(), 6);
+        assert_eq!(config.deposit_max_tx_confirmations(), 12);
+
+        let config: BridgeMonitoringConfig = toml::from_str(
+            r#"
+            esplora_url = "http://localhost:3002"
+            max_tx_confirmations = 6
+            deposit_max_tx_confirmations = 20
+            status_refetch_interval_s = 1
+            operators = []
+            "#,
+        )
+        .expect("parse deposit retention override");
+        assert_eq!(config.max_tx_confirmations(), 6);
+        assert_eq!(config.deposit_max_tx_confirmations(), 20);
     }
 
     #[test]

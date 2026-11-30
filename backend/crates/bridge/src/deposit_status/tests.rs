@@ -13,9 +13,7 @@ use std::{
 use bitcoin::{hashes::Hash, Block, BlockHash, OutPoint, Transaction, Txid};
 use bitcoind_async_client::error::ClientError;
 use status_config::{
-    test_utils::{
-        make_bitcoin_observer_config, make_bridge_config, LOCAL_ESPLORA_URL, TEST_MAX_CONFIRMATIONS,
-    },
+    test_utils::{make_bitcoin_observer_config, make_bridge_config, LOCAL_ESPLORA_URL},
     BridgeMonitoringConfig,
 };
 use strata_identifiers::{L1BlockCommitment, L1Height};
@@ -58,7 +56,7 @@ use crate::{
 };
 
 const REORG_SAFE_DEPTH: u32 = 6;
-const RETENTION: u64 = TEST_MAX_CONFIRMATIONS;
+const RETENTION: u64 = 6;
 /// Blocks after a request that place it well before the observer's first sync.
 const UNSCANNED_HISTORY: u32 = 100;
 
@@ -74,8 +72,7 @@ struct DepositStatusFixture {
 
 impl DepositStatusFixture {
     fn new() -> Self {
-        // Retries use a 1 ms backoff, distinguishable from the periodic refresh.
-        Self::with_config(make_bridge_config(LOCAL_ESPLORA_URL, &[], Some(0)))
+        Self::with_config(make_deposit_status_config())
     }
 
     fn with_config(config: BridgeMonitoringConfig) -> Self {
@@ -253,6 +250,12 @@ impl DepositStatusFixture {
         assert_eq!(stored, cached);
         cached.into_keys().collect()
     }
+}
+
+/// Bridge settings with the tests' deposit retention.
+fn make_deposit_status_config() -> BridgeMonitoringConfig {
+    // Retries use a 1 ms backoff, distinguishable from the periodic refresh.
+    make_bridge_config(LOCAL_ESPLORA_URL, &[], Some(0)).with_deposit_max_tx_confirmations(RETENTION)
 }
 
 /// Monitoring context reading the given Bitcoin client and observer storage.
@@ -1125,7 +1128,7 @@ async fn deposit_completes_after_observer_restart_and_catch_up() {
     let (_bitcoin_observer_status_tx, mut bitcoin_observer_status_rx) =
         watch::channel(observer.status().clone());
     let bridge_monitoring = BridgeStatusFixture::from_context(make_context(
-        make_bridge_config(LOCAL_ESPLORA_URL, &[], Some(0)),
+        make_deposit_status_config(),
         make_bitcoin_params(&[(&bridge, 1)]),
         btc_client,
         Arc::clone(&db),
@@ -1234,7 +1237,8 @@ async fn task_applies_changed_bridge_status_at_unchanged_tip() {
 #[test]
 fn maximum_retention_does_not_overflow() {
     let fixture = DepositStatusFixture::with_config(
-        make_bridge_config(LOCAL_ESPLORA_URL, &[], Some(0)).with_max_tx_confirmations(u64::MAX),
+        make_bridge_config(LOCAL_ESPLORA_URL, &[], Some(0))
+            .with_deposit_max_tx_confirmations(u64::MAX),
     );
     let row = fixture
         .deposit_info(u64::MAX, None, Some(&BridgeDepositStatus::Failed))
