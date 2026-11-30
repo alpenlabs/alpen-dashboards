@@ -10,5 +10,8 @@ pub(crate) mod observations;
 // Only tests use parameter loading until the Bitcoin observer consumes it.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod params;
+// Only tests use the Bitcoin source until the observer consumes it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod rpc;
 #[cfg(test)]
 pub(crate) mod test_utils;

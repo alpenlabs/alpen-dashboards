@@ -17,6 +17,7 @@
   strata-bridge-primitives.workspace    = true
   strata-bridge-rpc.workspace           = true
   strata-bridge-tx-graph.workspace      = true
+  strata-btc-types.workspace            = true
   strata-identifiers.workspace          = true
   strata-l1-txfmt.workspace             = true
   strata-primitives.workspace           = true
@@ -24,24 +25,24 @@
   strata-tasks.workspace                = true
   typed-sled.workspace                  = true
 
-  alloy-primitives.workspace = true
-  alloy-sol-types.workspace  = true
-  axum.workspace             = true
-  bitcoin.workspace          = true
-  hex.workspace              = true
-  jsonrpsee.workspace        = true
-  musig2.workspace           = true
-  reqwest.workspace          = true
-  serde.workspace            = true
-  serde_json.workspace       = true
-  sled.workspace             = true
-  thiserror.workspace        = true
-  tokio.workspace            = true
-  toml.workspace             = true
-  tracing.workspace          = true
+  alloy-primitives.workspace      = true
+  alloy-sol-types.workspace       = true
+  axum.workspace                  = true
+  bitcoin.workspace               = true
+  bitcoind-async-client.workspace = true
+  hex.workspace                   = true
+  jsonrpsee.workspace             = true
+  musig2.workspace                = true
+  reqwest.workspace               = true
+  serde.workspace                 = true
+  serde_json.workspace            = true
+  sled.workspace                  = true
+  thiserror.workspace             = true
+  tokio.workspace                 = true
+  toml.workspace                  = true
+  tracing.workspace               = true
 
 [dev-dependencies]
-  status-config              = { workspace = true, features = [ "test-utils" ] }
-  status-utils               = { workspace = true, features = [ "test-utils" ] }
-  strata-btc-types.workspace = true
-  tokio                      = { workspace = true, features = [ "test-util" ] }
+  status-config = { workspace = true, features = [ "test-utils" ] }
+  status-utils  = { workspace = true, features = [ "test-utils" ] }
+  tokio         = { workspace = true, features = [ "test-util" ] }
