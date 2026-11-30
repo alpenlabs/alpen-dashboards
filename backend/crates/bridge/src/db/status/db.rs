@@ -1,14 +1,18 @@
 use std::path::Path;
 
 use anyhow::Context;
+use bitcoin::OutPoint;
+use sled::transaction::{TransactionError, TransactionResult};
 use strata_bridge_primitives::types::DepositIdx;
-use typed_sled::{SledDb, SledTree};
+use typed_sled::{
+    error::Error as TypedSledError, transaction::SledTransactional, SledDb, SledTree,
+};
 
 use crate::{
     db::{
         error::{DbError, DbResult},
         traits::BridgeStatusDb,
-        types::{BridgeStatusDbSnapshot, StatusCursors},
+        types::{BridgeDepositStatus, BridgeStatusDbSnapshot, StatusCursors},
     },
     types::{
         ReimbursementStatusCursor, WithdrawalInfo, WithdrawalPairing, WithdrawalPairingCursor,
@@ -17,8 +21,9 @@ use crate::{
 };
 
 use super::schema::{
-    DepositInfoCursorSchema, ReimbursementStatusCursorSchema, WithdrawalInfoSchema,
-    WithdrawalPairingCursorSchema, WithdrawalPairingSchema, WithdrawalStatusCursorSchema,
+    BridgeDepositStatusSchema, DepositInfoCursorSchema, ReimbursementStatusCursorSchema,
+    WithdrawalInfoSchema, WithdrawalPairingCursorSchema, WithdrawalPairingSchema,
+    WithdrawalStatusCursorSchema,
 };
 
 const CURSOR_CELL_KEY: u8 = 0;
@@ -27,6 +32,7 @@ const CURSOR_CELL_KEY: u8 = 0;
 #[derive(Debug)]
 pub struct BridgeStatusDbSled {
     _db: SledDb,
+    bridge_deposit_statuses: SledTree<BridgeDepositStatusSchema>,
     withdrawals: SledTree<WithdrawalInfoSchema>,
     withdrawal_pairings: SledTree<WithdrawalPairingSchema>,
     deposit_info_cursor: SledTree<DepositInfoCursorSchema>,
@@ -64,6 +70,7 @@ impl BridgeStatusDbSled {
         let db = SledDb::new(sled_db)?;
 
         Ok(Self {
+            bridge_deposit_statuses: db.get_tree::<BridgeDepositStatusSchema>()?,
             withdrawals: db.get_tree::<WithdrawalInfoSchema>()?,
             withdrawal_pairings: db.get_tree::<WithdrawalPairingSchema>()?,
             deposit_info_cursor: db.get_tree::<DepositInfoCursorSchema>()?,
@@ -95,6 +102,10 @@ impl BridgeStatusDbSled {
 impl BridgeStatusDb for BridgeStatusDbSled {
     fn get_status_snapshot(&self) -> DbResult<BridgeStatusDbSnapshot> {
         Ok(BridgeStatusDbSnapshot::new(
+            self.bridge_deposit_statuses
+                .iter()
+                .map(|result| result.map_err(DbError::from))
+                .collect::<DbResult<_>>()?,
             self.withdrawals
                 .iter()
                 .map(|result| result.map_err(DbError::from))
@@ -110,6 +121,28 @@ impl BridgeStatusDb for BridgeStatusDbSled {
                 .collect::<DbResult<_>>()?,
             self.status_cursors()?,
         ))
+    }
+
+    fn put_bridge_deposit_statuses(
+        &self,
+        statuses: &[(OutPoint, BridgeDepositStatus)],
+    ) -> DbResult<()> {
+        if statuses.is_empty() {
+            return Ok(());
+        }
+
+        // Typed transaction inserts request one flush on commit and propagate its error.
+        let result: TransactionResult<(), TypedSledError> = (&self.bridge_deposit_statuses,)
+            .transaction(|(bridge_deposit_statuses,)| {
+                for (outpoint, status) in statuses {
+                    bridge_deposit_statuses.insert(outpoint, status)?;
+                }
+                Ok(())
+            });
+        result.map_err(|error| match error {
+            TransactionError::Abort(error) => error.into(),
+            TransactionError::Storage(error) => error.into(),
+        })
     }
 
     fn put_withdrawal_info(&self, deposit_idx: DepositIdx, info: &WithdrawalInfo) -> DbResult<()> {
@@ -183,6 +216,7 @@ mod tests {
     use super::*;
     use crate::{
         db::status::mock::MockBridgeStatusDb,
+        l1::deposits::deposit_request_outpoint,
         test_utils::make_unique_db_path,
         types::{WithdrawalInfo, WithdrawalPairing, WithdrawalStatus},
     };
@@ -201,6 +235,7 @@ mod tests {
 
     fn assert_empty_snapshot(db: &impl BridgeStatusDb) {
         let snapshot = db.get_status_snapshot().expect("snapshot");
+        assert!(snapshot.bridge_deposit_statuses.is_empty());
         assert!(snapshot.withdrawals.is_empty());
         assert!(snapshot.withdrawal_pairings.is_empty());
         assert_eq!(snapshot.cursors, StatusCursors::default());
@@ -286,6 +321,58 @@ mod tests {
         );
     }
 
+    fn sorted_bridge_deposit_statuses(
+        db: &impl BridgeStatusDb,
+    ) -> Vec<(OutPoint, BridgeDepositStatus)> {
+        let mut statuses = db
+            .get_status_snapshot()
+            .expect("snapshot")
+            .bridge_deposit_statuses;
+        statuses.sort_by_key(|(outpoint, _)| *outpoint);
+        statuses
+    }
+
+    fn assert_bridge_deposit_status_put_updates_only_given_requests(db: &impl BridgeStatusDb) {
+        let first = deposit_request_outpoint(make_txid(1));
+        let second = deposit_request_outpoint(make_txid(2));
+        db.put_bridge_deposit_statuses(&[
+            (first, BridgeDepositStatus::InProgress),
+            (second, BridgeDepositStatus::Failed),
+        ])
+        .expect("save statuses");
+        assert_eq!(
+            sorted_bridge_deposit_statuses(db),
+            vec![
+                (first, BridgeDepositStatus::InProgress),
+                (second, BridgeDepositStatus::Failed)
+            ]
+        );
+
+        // Updating one request replaces its status and keeps the other request's.
+        let complete = BridgeDepositStatus::Complete {
+            deposit_txid: make_txid(3),
+        };
+        db.put_bridge_deposit_statuses(&[(first, complete)])
+            .expect("complete first deposit");
+        db.put_bridge_deposit_statuses(&[]).expect("empty batch");
+        assert_eq!(
+            sorted_bridge_deposit_statuses(db),
+            vec![(first, complete), (second, BridgeDepositStatus::Failed)]
+        );
+    }
+
+    #[test]
+    fn bridge_deposit_status_put_updates_only_given_requests_sled() {
+        assert_bridge_deposit_status_put_updates_only_given_requests(
+            &BridgeStatusDbSled::open_temporary().expect("open DB"),
+        );
+    }
+
+    #[test]
+    fn bridge_deposit_status_put_updates_only_given_requests_mock() {
+        assert_bridge_deposit_status_put_updates_only_given_requests(&MockBridgeStatusDb::default());
+    }
+
     #[test]
     fn new_status_db_returns_empty_snapshot_sled() {
         let db = BridgeStatusDbSled::open_temporary().expect("open db");
@@ -324,9 +411,27 @@ mod tests {
         let path = make_unique_db_path("bridge_status_db_reopen");
         let withdrawal = make_withdrawal_info(9, WithdrawalStatus::Complete);
         let deposit_info_cursor = 42;
+        let statuses = [
+            (
+                deposit_request_outpoint(make_txid(1)),
+                BridgeDepositStatus::InProgress,
+            ),
+            (
+                deposit_request_outpoint(make_txid(2)),
+                BridgeDepositStatus::Failed,
+            ),
+            (
+                deposit_request_outpoint(make_txid(3)),
+                BridgeDepositStatus::Complete {
+                    deposit_txid: make_txid(4),
+                },
+            ),
+        ];
 
         {
             let db = BridgeStatusDbSled::open(&path).expect("open db");
+            db.put_bridge_deposit_statuses(&statuses)
+                .expect("put deposit statuses");
             db.put_withdrawal_info(7, &withdrawal)
                 .expect("put withdrawal");
             db.put_deposit_info_cursor(deposit_info_cursor)
@@ -336,6 +441,9 @@ mod tests {
         {
             let db = BridgeStatusDbSled::open(&path).expect("reopen db");
             let snapshot = db.get_status_snapshot().expect("snapshot");
+            let mut restored_statuses = snapshot.bridge_deposit_statuses;
+            restored_statuses.sort_by_key(|(outpoint, _)| *outpoint);
+            assert_eq!(restored_statuses, statuses);
             assert_eq!(snapshot.withdrawals.len(), 1);
             assert_eq!(snapshot.withdrawals[0].0, 7);
             assert_eq!(

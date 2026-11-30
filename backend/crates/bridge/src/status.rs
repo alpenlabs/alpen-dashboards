@@ -4,14 +4,15 @@ use axum::Json;
 use bitcoin::Txid;
 use std::{collections::BTreeSet, sync::Arc};
 use strata_bridge_primitives::types::DepositIdx;
-use strata_bridge_rpc::types::RpcOperatorStatus;
+use strata_bridge_rpc::types::{RpcDepositInfo, RpcOperatorStatus};
 use strata_primitives::L1Height;
 use strata_tasks::ShutdownGuard;
 
 use super::{
     bridge_rpc,
     context::BridgeMonitoringContext,
-    l1::esplora::EsploraClient,
+    db::types::BridgeDepositStatus,
+    l1::{deposits::deposit_request_outpoint, esplora::EsploraClient},
     state::{BridgeMonitoringState, DepositInfoUpdate, ReimbursementInfoUpdate},
     types::{
         BridgeStatus, DepositInfo, DepositStatus, OperatorStatus, ReimbursementInfo,
@@ -84,13 +85,45 @@ async fn refresh_bridge_status<B>(context: &BridgeMonitoringContext<B>) {
             context.config().withdrawal_pairing_batch_size(),
         )
         .await;
-        let deposit_infos =
+        let responses =
             get_deposit_infos(context.bridge_rpc(), &candidates.deposit_indices()).await;
+        let statuses = responses
+            .iter()
+            .map(|info| {
+                (
+                    deposit_request_outpoint(info.deposit_request_txid),
+                    BridgeDepositStatus::from(&info.status),
+                )
+            })
+            .collect::<Vec<_>>();
+        let statuses_saved = match context
+            .state()
+            .apply_bridge_deposit_status_updates(context.status_db(), &statuses)
+            .await
+        {
+            Ok(()) => true,
+            Err(error) => {
+                warn!(%error, "failed to persist bridge deposit statuses");
+                false
+            }
+        };
+        let deposit_infos = responses
+            .iter()
+            .map(|info| (info.deposit_idx, DepositInfo::from(info)))
+            .collect::<Vec<_>>();
 
-        // Deposit statuses need confirmation counts, which require the current Bitcoin tip.
-        if let Some(tip) = tip {
-            refresh_deposit_statuses(context, tip, &candidates.status_candidates, &deposit_infos)
+        // Keep the cursor in place until statuses are saved, so failed writes are retried.
+        if statuses_saved {
+            // Deposit statuses need confirmation counts, which require the current Bitcoin tip.
+            if let Some(tip) = tip {
+                refresh_deposit_statuses(
+                    context,
+                    tip,
+                    &candidates.status_candidates,
+                    &deposit_infos,
+                )
                 .await;
+            }
         }
 
         // Pairing uses bridge answers and indexed requests, so it can proceed without a tip.
@@ -340,7 +373,7 @@ fn select_pairing_deposit_candidates(
 async fn get_deposit_infos(
     rpc_manager: &bridge_rpc::RpcClientManager,
     deposit_indices: &[DepositIdx],
-) -> Vec<(DepositIdx, DepositInfo)> {
+) -> Vec<RpcDepositInfo> {
     info!(
         deposit_count = deposit_indices.len(),
         "fetching deposit details"
@@ -356,7 +389,7 @@ async fn get_deposit_infos(
             }
         };
 
-        deposit_infos.push((dep_info.deposit_idx, DepositInfo::from(&dep_info)));
+        deposit_infos.push(dep_info);
     }
 
     if deposit_infos.is_empty() {
@@ -520,7 +553,11 @@ mod tests {
     use tokio::{runtime::Handle, sync::oneshot};
 
     use crate::{
-        test_utils::{make_deposit_info, make_reimbursement_info, BridgeStatusFixture},
+        db::withdrawal_index::mock::MockWithdrawalIndexerDb,
+        test_utils::{
+            make_deposit_info, make_reimbursement_info, BridgeDepositStatusWriteFailure,
+            BridgeStatusFixture, FailingBridgeDepositStatusDb,
+        },
         types::{ChallengeStep, WithdrawalStatus},
     };
 
@@ -982,12 +1019,89 @@ mod tests {
             fixture.snapshot().withdrawal_pairings,
             vec![WithdrawalPairing::new(0, 0)]
         );
+        // The successful bridge status is retained even though status refresh has no tip.
+        let info = make_deposit_info(DepositStatus::Complete);
+        assert_eq!(
+            fixture.snapshot().bridge_deposit_statuses,
+            vec![(
+                deposit_request_outpoint(info.deposit_request_txid),
+                BridgeDepositStatus::Complete {
+                    deposit_txid: info.deposit_txid.expect("deposit txid")
+                },
+            )]
+        );
         let status = fixture.bridge_status().await;
         assert_eq!(status.deposits.len(), 1);
         assert!(matches!(
             status.deposits[0].status,
             DepositStatus::InProgress
         ));
+    }
+
+    #[tokio::test]
+    async fn failed_bridge_deposit_status_write_keeps_cursor_and_allows_pairing() {
+        let server = TestRpcServer::with_routes(
+            vec![
+                // First poll: a completed deposit is paired despite a bridge status write failure.
+                json!({"result": 1}),
+                json!({"result": [0]}),
+                make_completed_deposit_reply(),
+                json!({"result": null}), // Newly paired withdrawal has not been fulfilled.
+                // Next poll: the deposit cursor stayed in place, so the status is fetched again.
+                json!({"result": 1}),
+                json!({"result": [0]}),
+                make_completed_deposit_reply(),
+                json!({"result": null}),
+            ],
+            Router::new()
+                .route(
+                    "/blocks/tip/height",
+                    get(|| async { TEST_CHAIN_TIP_HEIGHT.to_string() }),
+                )
+                .route(
+                    "/tx/{txid}/status",
+                    get(|| async {
+                        // Enough confirmations to expire the legacy row and advance its cursor.
+                        Json(json!({"confirmed": true, "block_height": 1}))
+                    }),
+                ),
+        )
+        .await;
+        let db = FailingBridgeDepositStatusDb::default();
+        db.fail_next_write(BridgeDepositStatusWriteFailure::BeforeWrite);
+        let fixture = BridgeStatusFixture::with_dbs(
+            make_monitoring_config(&server),
+            MockWithdrawalIndexerDb::default(),
+            db.clone(),
+        );
+        fixture.index_withdrawal_event(1);
+        fixture
+            .apply_deposit_update(0, make_deposit_info(DepositStatus::InProgress), None)
+            .await;
+
+        refresh_bridge_status(fixture.context()).await;
+        assert_eq!(db.writes(), 1);
+        assert!(fixture.snapshot().bridge_deposit_statuses.is_empty());
+        assert_eq!(fixture.snapshot().cursors.deposit_info, 0);
+        assert!(matches!(
+            fixture.bridge_status().await.deposits[0].status,
+            DepositStatus::InProgress
+        ));
+        assert_eq!(
+            fixture.snapshot().withdrawal_pairings,
+            vec![WithdrawalPairing::new(0, 0)]
+        );
+        assert!(server
+            .methods()
+            .iter()
+            .any(|method| method == "stratabridge_withdrawalStatus"));
+
+        // Successful persistence on the next poll allows status expiry and cursor advancement.
+        refresh_bridge_status(fixture.context()).await;
+        assert_eq!(db.writes(), 2);
+        assert_eq!(fixture.snapshot().bridge_deposit_statuses.len(), 1);
+        assert_eq!(fixture.snapshot().cursors.deposit_info, 1);
+        assert!(fixture.bridge_status().await.deposits.is_empty());
     }
 
     #[tokio::test]

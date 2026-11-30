@@ -6,8 +6,8 @@ use crate::{
     db::{
         error::DbResult,
         types::{
-            BitcoinObserverState, BridgeStatusDbSnapshot, DbIndexerState, DbWithdrawalEventIndex,
-            DbWithdrawalRequest, DbWithdrawalRequestRow,
+            BitcoinObserverState, BridgeDepositStatus, BridgeStatusDbSnapshot, DbIndexerState,
+            DbWithdrawalEventIndex, DbWithdrawalRequest, DbWithdrawalRequestRow,
         },
     },
     l1::observations::{BlockObservations, ObservedDeposit},
@@ -55,6 +55,14 @@ pub trait WithdrawalIndexerDb: Send + Sync + 'static {
 pub trait BridgeStatusDb: Send + Sync + 'static {
     /// Loads all persisted status rows, pairings, and cursors.
     fn get_status_snapshot(&self) -> DbResult<BridgeStatusDbSnapshot>;
+
+    /// Atomically stores deposit statuses and flushes them before returning success.
+    ///
+    /// A flush error may occur after the batch has been applied.
+    fn put_bridge_deposit_statuses(
+        &self,
+        statuses: &[(OutPoint, BridgeDepositStatus)],
+    ) -> DbResult<()>;
 
     /// Inserts or replaces one withdrawal status row.
     fn put_withdrawal_info(&self, deposit_idx: DepositIdx, info: &WithdrawalInfo) -> DbResult<()>;
