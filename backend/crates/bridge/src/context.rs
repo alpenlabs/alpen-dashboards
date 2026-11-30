@@ -72,12 +72,28 @@ impl<B> BridgeMonitoringContext<B> {
         &self.config
     }
 
+    pub(crate) fn bitcoin_observer_config(&self) -> &BitcoinObserverConfig {
+        &self.bitcoin_observer_config
+    }
+
+    pub(crate) fn params(&self) -> &BitcoinParams {
+        &self.params
+    }
+
+    pub(crate) fn btc_client(&self) -> &B {
+        &self.btc_client
+    }
+
     pub(crate) fn bridge_rpc(&self) -> &RpcClientManager {
         &self.bridge_rpc
     }
 
     pub(crate) fn esplora(&self) -> &EsploraClient {
         &self.esplora_client
+    }
+
+    pub(crate) fn bitcoin_observer_db(&self) -> &dyn BitcoinObserverDb {
+        self.bitcoin_observer_db.as_ref()
     }
 
     pub(crate) fn status_db(&self) -> &dyn BridgeStatusDb {
@@ -152,9 +168,8 @@ mod tests {
     use super::*;
     use crate::{
         db::{status::mock::MockBridgeStatusDb, withdrawal_index::mock::MockWithdrawalIndexerDb},
-        l1::test_utils::MockBitcoinSource,
-        state::DepositInfoUpdate,
-        test_utils::{make_bridge_context, make_deposit_info, TEST_MAX_CONFIRMATIONS},
+        l1::{deposits::deposit_request_outpoint, test_utils::MockBitcoinSource},
+        test_utils::{make_bridge_context, make_deposit_info},
         types::DepositStatus,
     };
 
@@ -167,24 +182,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bridge_status_includes_completed_deposit_below_confirmation_cutoff() {
-        // Drive a production update, then query it through the context used by HTTP.
+    async fn bridge_status_returns_cached_deposits() {
+        // Store derived deposit rows, then query them through the context used by HTTP.
         let context = make_context();
         let info = make_deposit_info(DepositStatus::Complete);
 
-        context
-            .state()
-            .apply_deposit_info_updates(
-                context.status_db(),
-                vec![DepositInfoUpdate {
-                    deposit_idx: 0,
-                    info,
-                    confirmations: Some(1),
-                }],
-                TEST_MAX_CONFIRMATIONS,
-            )
-            .await
-            .expect("apply deposit update");
+        assert!(
+            context
+                .state()
+                .replace_deposits(
+                    &Default::default(),
+                    [(deposit_request_outpoint(info.deposit_request_txid), info)]
+                        .into_iter()
+                        .collect(),
+                )
+                .await
+        );
 
         let status = context.bridge_status().await;
 

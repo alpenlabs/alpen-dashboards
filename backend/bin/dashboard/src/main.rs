@@ -3,9 +3,10 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use anyhow::Result;
 use axum::{routing::get, Router};
 use status_bridge::{
-    bridge_monitoring_task, get_bridge_status, run_bitcoin_observer, run_withdrawal_indexer,
-    BitcoinObserverDbSled, BitcoinObserverStatus, BitcoinParams, BitcoinRpcClient,
-    BridgeMonitoringContext, BridgeStatusDbSled, WithdrawalIndexerDbSled,
+    bridge_monitoring_task, deposit_status_monitoring_task, get_bridge_status,
+    run_bitcoin_observer, run_withdrawal_indexer, BitcoinObserverDbSled, BitcoinObserverStatus,
+    BitcoinParams, BitcoinRpcClient, BridgeMonitoringContext, BridgeStatusDbSled,
+    WithdrawalIndexerDbSled,
 };
 use status_config::Config;
 use status_network::{get_network_status, network_monitoring_task, NetworkMonitoringContext};
@@ -35,7 +36,7 @@ fn main() -> Result<()> {
     let executor = task_manager.create_executor();
 
     let withdrawal_index_db = Arc::new(WithdrawalIndexerDbSled::open(config.datadir())?);
-    let (bitcoin_observer_status_tx, _bitcoin_observer_status_rx) =
+    let (bitcoin_observer_status_tx, bitcoin_observer_status_rx) =
         watch::channel(BitcoinObserverStatus::default());
     let network_context = Arc::new(NetworkMonitoringContext::new(config.network().clone()));
     let bridge_context = Arc::new(BridgeMonitoringContext::new(
@@ -86,6 +87,14 @@ fn main() -> Result<()> {
         let bridge_context = Arc::clone(&bridge_context);
         move |shutdown| async move {
             run_bitcoin_observer(bridge_context, bitcoin_observer_status_tx, shutdown).await
+        }
+    });
+
+    executor.spawn_critical_async_with_shutdown("deposit-status", {
+        let bridge_context = Arc::clone(&bridge_context);
+        move |shutdown| async move {
+            deposit_status_monitoring_task(bridge_context, bitcoin_observer_status_rx, shutdown)
+                .await
         }
     });
 

@@ -3,7 +3,9 @@
 use bitcoin::PublicKey;
 use toml::{Table, Value};
 
-use crate::{BridgeMonitoringConfig, BridgeOperator, NetworkMonitoringConfig};
+use crate::{
+    BitcoinObserverConfig, BridgeMonitoringConfig, BridgeOperator, NetworkMonitoringConfig,
+};
 
 pub const LOCAL_ESPLORA_URL: &str = "http://localhost:3002";
 
@@ -47,6 +49,13 @@ pub fn make_bridge_config(
     );
     insert_retry_table(&mut table, max_retries);
     table.try_into().expect("build test bridge config")
+}
+
+/// Bitcoin observer settings with every default applied.
+pub fn make_bitcoin_observer_config() -> BitcoinObserverConfig {
+    Table::new()
+        .try_into()
+        .expect("build test Bitcoin observer config")
 }
 
 pub fn make_bridge_operator(name: &str, public_key: &PublicKey, rpc_url: &str) -> BridgeOperator {

@@ -54,7 +54,7 @@ pub(crate) struct WithdrawalPairingState {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct BridgeStatusCache {
     bridge_deposit_statuses: BTreeMap<OutPoint, BridgeDepositStatus>,
-    deposits: HashMap<DepositIdx, CacheEntry<DepositInfo>>,
+    deposits: BTreeMap<OutPoint, DepositInfo>,
     deposit_info_cursor: DepositIdx,
     withdrawal_pairing: WithdrawalPairingState,
     withdrawal_status_cursor: WithdrawalStatusCursor,
@@ -99,6 +99,15 @@ impl BridgeStatusCache {
     ) {
         self.bridge_deposit_statuses
             .extend(statuses.iter().copied());
+    }
+
+    pub(crate) fn deposits(&self) -> Vec<DepositInfo> {
+        self.deposits.values().copied().collect()
+    }
+
+    /// Replace all deposit rows; expiry is applied when the rows are derived.
+    pub(crate) fn replace_deposits(&mut self, deposits: BTreeMap<OutPoint, DepositInfo>) {
+        self.deposits = deposits;
     }
 
     pub(crate) fn deposit_info_cursor(&self) -> DepositIdx {
@@ -171,21 +180,6 @@ impl BridgeStatusCache {
         self.reimbursement_status_cursor = cursor;
     }
 
-    /// Update deposit cache entry
-    pub(crate) fn update_deposit(
-        &mut self,
-        deposit_idx: DepositIdx,
-        info: DepositInfo,
-        confirmations: Option<u64>,
-    ) {
-        if let Some(entry) = self.deposits.get_mut(&deposit_idx) {
-            entry.update(info, confirmations);
-        } else {
-            self.deposits
-                .insert(deposit_idx, CacheEntry::new(info, confirmations));
-        }
-    }
-
     /// Update withdrawal cache entry
     pub(crate) fn update_withdrawal(
         &mut self,
@@ -226,16 +220,6 @@ impl BridgeStatusCache {
         self.operators.clone()
     }
 
-    /// Batch update deposits
-    pub(crate) fn apply_deposit_updates(
-        &mut self,
-        updates: Vec<(DepositIdx, DepositInfo, Option<u64>)>,
-    ) {
-        for (deposit_idx, info, confirmations) in updates {
-            self.update_deposit(deposit_idx, info, confirmations);
-        }
-    }
-
     /// Batch update withdrawals
     pub(crate) fn apply_withdrawal_updates(
         &mut self,
@@ -254,18 +238,6 @@ impl BridgeStatusCache {
         for (deposit_idx, info, confirmations) in updates {
             self.update_reimbursement(deposit_idx, info, confirmations);
         }
-    }
-
-    /// Filter deposits based on deposit index, row value, and confirmations.
-    pub(crate) fn filter_deposits<F>(&self, filter: F) -> Vec<(DepositIdx, DepositInfo)>
-    where
-        F: Fn(DepositIdx, &DepositInfo, Option<u64>) -> bool,
-    {
-        self.deposits
-            .iter()
-            .filter(|(deposit_idx, entry)| filter(**deposit_idx, &entry.data, entry.confirmations))
-            .map(|(deposit_idx, entry)| (*deposit_idx, entry.data))
-            .collect()
     }
 
     /// Filter withdrawals based on deposit index, row value, and confirmations.
@@ -290,13 +262,6 @@ impl BridgeStatusCache {
             .filter(|(deposit_idx, entry)| filter(**deposit_idx, &entry.data, entry.confirmations))
             .map(|(deposit_idx, entry)| (*deposit_idx, entry.data))
             .collect()
-    }
-
-    /// Purge specific deposit entries
-    pub(crate) fn purge_deposits(&mut self, deposits_to_purge: Vec<DepositIdx>) {
-        for deposit_idx in deposits_to_purge {
-            self.deposits.remove(&deposit_idx);
-        }
     }
 
     /// Purge specific withdrawal entries

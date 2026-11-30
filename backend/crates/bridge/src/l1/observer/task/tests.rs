@@ -6,7 +6,7 @@ use anyhow::Result;
 use bitcoin::{Block, BlockHash};
 use bitcoind_async_client::error::ClientError;
 use status_config::{
-    test_utils::{make_bridge_config, LOCAL_ESPLORA_URL},
+    test_utils::{make_bitcoin_observer_config, make_bridge_config, LOCAL_ESPLORA_URL},
     BitcoinObserverConfig,
 };
 use strata_identifiers::L1Height;
@@ -28,8 +28,8 @@ use crate::{
         observer::BitcoinObserverStatus,
         rpc::{BitcoinChainInfo, BitcoinRpcError, BitcoinSource},
         test_utils::{
-            make_bitcoin_params, BlockWriteFailure, FailingBitcoinObserverDb, MockBitcoinSource,
-            TestBridgeOperators, OBSERVER_RECOVERY_DELAY, TEST_DEPOSIT_AMOUNT, TEST_MAGIC,
+            make_bitcoin_params, make_observer_bridge, BlockWriteFailure, FailingBitcoinObserverDb,
+            MockBitcoinSource,
         },
     },
 };
@@ -115,11 +115,10 @@ fn make_context<R>(
     source: R,
     config: BitcoinObserverConfig,
 ) -> BridgeMonitoringContext<R> {
-    let bridge = TestBridgeOperators::new(TEST_MAGIC, TEST_DEPOSIT_AMOUNT, OBSERVER_RECOVERY_DELAY);
     BridgeMonitoringContext::new(
         make_bridge_config(LOCAL_ESPLORA_URL, &[], None),
         config,
-        Arc::new(make_bitcoin_params(&[(&bridge, 1)])),
+        Arc::new(make_bitcoin_params(&[(&make_observer_bridge(), 1)])),
         Arc::new(source),
         db,
         Arc::new(MockBridgeStatusDb::default()),
@@ -128,16 +127,13 @@ fn make_context<R>(
     .expect("observer context")
 }
 
-fn make_config() -> BitcoinObserverConfig {
-    toml::from_str("").expect("observer defaults")
-}
-
 #[tokio::test(start_paused = true)]
 async fn observer_task_drains_batches_without_waiting() {
     let db = Arc::new(FailingBitcoinObserverDb::default());
     let source = MockBitcoinSource::default();
     source.append_empty(3);
-    let config = make_config().with_blocks_per_batch(NonZeroU32::new(1).expect("one block"));
+    let config = make_bitcoin_observer_config()
+        .with_blocks_per_batch(NonZeroU32::new(1).expect("one block"));
     let mut task = BitcoinObserverTaskFixture::new(make_context(Arc::clone(&db), source, config));
     let started = Instant::now();
 
@@ -159,7 +155,7 @@ async fn observer_task_retries_from_published_progress() {
     let source = MockBitcoinSource::default();
     source.append_empty(2);
     source.reply_once(2, Err(ClientError::Server(-28, "warming up".into()).into()));
-    let config = make_config();
+    let config = make_bitcoin_observer_config();
     let interval = Duration::from_secs(config.poll_interval_s());
     let mut task =
         BitcoinObserverTaskFixture::new(make_context(Arc::clone(&db), source.clone(), config));
@@ -183,7 +179,7 @@ async fn observer_task_publishes_progress_before_fatal_write_exit() {
     let mut task = BitcoinObserverTaskFixture::new(make_context(
         Arc::clone(&db),
         MockBitcoinSource::default(),
-        make_config(),
+        make_bitcoin_observer_config(),
     ));
 
     // Progress is published before the fatal write error stops the task.
@@ -197,7 +193,7 @@ async fn observer_task_retains_progress_without_receivers() {
     let context = make_context(
         Arc::new(FailingBitcoinObserverDb::default()),
         MockBitcoinSource::default(),
-        make_config(),
+        make_bitcoin_observer_config(),
     );
     // Close the only receiver before the task runs, as when the reader starts later.
     let (status_tx, status_rx) = watch::channel(BitcoinObserverStatus::default());
@@ -218,7 +214,7 @@ async fn observer_task_stops_during_idle_wait() {
     let mut task = BitcoinObserverTaskFixture::new(make_context(
         Arc::new(FailingBitcoinObserverDb::default()),
         MockBitcoinSource::default(),
-        make_config(),
+        make_bitcoin_observer_config(),
     ));
     assert!(task.next_status().await.caught_up);
     let stopped = Instant::now();
@@ -233,8 +229,11 @@ async fn observer_task_cancels_in_flight_query() {
         query_started: Arc::clone(&query_started),
     };
     let db = Arc::new(FailingBitcoinObserverDb::default());
-    let task =
-        BitcoinObserverTaskFixture::new(make_context(Arc::clone(&db), source, make_config()));
+    let task = BitcoinObserverTaskFixture::new(make_context(
+        Arc::clone(&db),
+        source,
+        make_bitcoin_observer_config(),
+    ));
 
     query_started.notified().await;
     let stopped = Instant::now();

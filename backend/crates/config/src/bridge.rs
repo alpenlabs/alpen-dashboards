@@ -92,6 +92,12 @@ impl BridgeMonitoringConfig {
     }
 
     #[cfg(any(test, feature = "test-utils"))]
+    pub fn with_max_tx_confirmations(mut self, max_tx_confirmations: u64) -> Self {
+        self.max_tx_confirmations = max_tx_confirmations;
+        self
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn with_withdrawal_pairing_batch_size(mut self, batch_size: usize) -> Self {
         self.withdrawal_pairing_batch_size = batch_size;
         self

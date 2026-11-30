@@ -39,7 +39,7 @@ use super::{
     observations::{BlockObservations, ObservedDeposit},
     observer::{BitcoinObserver, BitcoinObserverError, BitcoinObserverStatus},
     params::BitcoinParams,
-    rpc::{BitcoinChainInfo, BitcoinRpcError, BitcoinSource},
+    rpc::{BitcoinChainInfo, BitcoinRpcError, BitcoinSource, BitcoinTransactionSource},
 };
 use crate::db::{
     bitcoin_observer::mock::MockBitcoinObserverDb,
@@ -494,6 +494,27 @@ impl BitcoinSource for MockBitcoinSource {
     }
 }
 
+impl BitcoinTransactionSource for MockBitcoinSource {
+    async fn get_transaction_block(
+        &self,
+        txid: Txid,
+    ) -> Result<Option<L1BlockCommitment>, BitcoinRpcError> {
+        let chain = self.chain.lock().expect("test chain");
+        Ok(chain.blocks.iter().enumerate().find_map(|(height, block)| {
+            block
+                .txdata
+                .iter()
+                .any(|tx| tx.compute_txid() == txid)
+                .then(|| {
+                    L1BlockCommitment::new(
+                        L1Height::try_from(height).expect("test height"),
+                        block.block_hash().to_l1_block_id(),
+                    )
+                })
+        }))
+    }
+}
+
 /// Point at which a one-shot block write fails.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum BlockWriteFailure {
@@ -688,6 +709,11 @@ pub(crate) fn make_bitcoin_block(
 
 fn make_db_io_error() -> DbError {
     sled::Error::Io(io::Error::other("injected observer storage failure")).into()
+}
+
+/// Bridge operators with the observer tests' recovery delay.
+pub(crate) fn make_observer_bridge() -> TestBridgeOperators {
+    TestBridgeOperators::new(TEST_MAGIC, TEST_DEPOSIT_AMOUNT, OBSERVER_RECOVERY_DELAY)
 }
 
 /// Loads observation parameters from the test operator schedule.

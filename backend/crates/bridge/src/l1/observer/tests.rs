@@ -4,7 +4,7 @@ use std::{fs, num::NonZeroU32, sync::Arc};
 
 use bitcoin::{blockdata::constants::genesis_block, Amount, Network, TxOut};
 use bitcoind_async_client::error::ClientError;
-use status_config::BitcoinObserverConfig;
+use status_config::test_utils::make_bitcoin_observer_config;
 use strata_btc_types::BlockHashExt;
 
 use super::{initial_scan_height, BitcoinObserver, BitcoinObserverError};
@@ -14,10 +14,10 @@ use crate::{
         deposits::{deposit_request_outpoint, DepositSpend},
         params::BitcoinParams,
         test_utils::{
-            make_bitcoin_params, make_params_toml, make_request_spend, BitcoinObserverFixture,
-            BlockWriteFailure, MockBitcoinSource, TestBridgeOperators, TestUserWallet,
-            OBSERVER_MAX_TX_CONFIRMATIONS, OBSERVER_RECOVERY_DELAY, TEST_DEPOSIT_AMOUNT,
-            TEST_DEPOSIT_INDEX, TEST_MAGIC, TEST_WALLET_SEED,
+            make_bitcoin_params, make_observer_bridge, make_params_toml, make_request_spend,
+            BitcoinObserverFixture, BlockWriteFailure, MockBitcoinSource, TestBridgeOperators,
+            TestUserWallet, OBSERVER_MAX_TX_CONFIRMATIONS, OBSERVER_RECOVERY_DELAY,
+            TEST_DEPOSIT_AMOUNT, TEST_DEPOSIT_INDEX, TEST_MAGIC, TEST_WALLET_SEED,
         },
     },
     test_utils::make_unique_db_path,
@@ -106,7 +106,7 @@ async fn observer_links_request_and_deposit_in_same_block() {
 
 #[tokio::test]
 async fn observer_classifies_spend_with_request_covenant() {
-    let bridge = make_bridge();
+    let bridge = make_observer_bridge();
     let replacement = TestBridgeOperators::with_operator_seeds(
         TEST_MAGIC,
         TEST_DEPOSIT_AMOUNT,
@@ -118,7 +118,7 @@ async fn observer_classifies_spend_with_request_covenant() {
         bridge,
         TestUserWallet::new(TEST_WALLET_SEED),
         params,
-        make_config(),
+        make_bitcoin_observer_config(),
     );
     let request_tx = fixture.user_wallet.make_request(fixture.bridge.params(), 0);
     fixture.bitcoin_source.append(vec![request_tx.clone()]);
@@ -227,7 +227,7 @@ async fn observer_ignores_deposit_for_unscanned_request() {
     let request_tx = fixture.user_wallet.make_request(fixture.bridge.params(), 0);
     fixture.bitcoin_source.append(vec![request_tx.clone()]);
     let params = make_bitcoin_params(&[(&fixture.bridge, 1)]);
-    let config = make_config();
+    let config = make_bitcoin_observer_config();
     // Move the initial scan beyond the request using the production visibility boundary.
     let mut tip = 1;
     while initial_scan_height(&params, &config, OBSERVER_MAX_TX_CONFIRMATIONS, tip)
@@ -254,8 +254,13 @@ async fn observer_includes_request_at_first_sync_boundary() {
     fixture.bitcoin_source.append(vec![request_tx.clone()]);
     let params = make_bitcoin_params(&[(&fixture.bridge, 1)]);
     let mut tip = 3;
-    while initial_scan_height(&params, &make_config(), OBSERVER_MAX_TX_CONFIRMATIONS, tip)
-        .expect("first height")
+    while initial_scan_height(
+        &params,
+        &make_bitcoin_observer_config(),
+        OBSERVER_MAX_TX_CONFIRMATIONS,
+        tip,
+    )
+    .expect("first height")
         < 3
     {
         fixture.bitcoin_source.append_empty(1);
@@ -277,9 +282,10 @@ async fn observer_includes_request_at_first_sync_boundary() {
 #[tokio::test]
 async fn observer_anchors_safely_when_protocol_genesis_is_ahead() {
     // Even before protocol genesis, shallow Bitcoin blocks need manifests for rollback.
-    let bridge = make_bridge();
+    let bridge = make_observer_bridge();
     let params = make_params_with_genesis(&bridge, 100);
-    let config = make_config().with_blocks_per_batch(NonZeroU32::new(1).expect("batch"));
+    let config =
+        make_bitcoin_observer_config().with_blocks_per_batch(NonZeroU32::new(1).expect("batch"));
     let mut fixture = BitcoinObserverFixture::new(
         bridge,
         TestUserWallet::new(TEST_WALLET_SEED),
@@ -308,8 +314,9 @@ async fn observer_anchors_safely_when_protocol_genesis_is_ahead() {
 
 #[tokio::test]
 async fn observer_clamps_anchor_when_genesis_is_in_reorg_window() {
-    let bridge = make_bridge();
-    let config = make_config().with_blocks_per_batch(NonZeroU32::new(1).expect("batch"));
+    let bridge = make_observer_bridge();
+    let config =
+        make_bitcoin_observer_config().with_blocks_per_batch(NonZeroU32::new(1).expect("batch"));
     let params = make_params_with_genesis(&bridge, 9);
     let mut fixture = BitcoinObserverFixture::new(
         bridge,
@@ -326,13 +333,13 @@ async fn observer_clamps_anchor_when_genesis_is_in_reorg_window() {
 
 #[tokio::test]
 async fn observer_scans_from_genesis_on_young_chain() {
-    let bridge = make_bridge();
+    let bridge = make_observer_bridge();
     let params = make_params_with_genesis(&bridge, 100);
     let mut fixture = BitcoinObserverFixture::new(
         bridge,
         TestUserWallet::new(TEST_WALLET_SEED),
         params,
-        make_config(),
+        make_bitcoin_observer_config(),
     );
     fixture.bitcoin_source.append_empty(3);
     // No block is deep enough to anchor; all four blocks, including genesis, are scanned.
@@ -348,13 +355,13 @@ async fn observer_scans_from_genesis_on_young_chain() {
 
 #[tokio::test]
 async fn observer_reorgs_shallow_blocks_before_protocol_genesis() {
-    let bridge = make_bridge();
+    let bridge = make_observer_bridge();
     let params = make_params_with_genesis(&bridge, 100);
     let mut fixture = BitcoinObserverFixture::new(
         bridge,
         TestUserWallet::new(TEST_WALLET_SEED),
         params,
-        make_config(),
+        make_bitcoin_observer_config(),
     );
     fixture.bitcoin_source.append_empty(3);
     let first = fixture.poll().await.expect("initial chain");
@@ -370,8 +377,9 @@ async fn observer_reorgs_shallow_blocks_before_protocol_genesis() {
 
 #[tokio::test]
 async fn observer_catches_up_in_bounded_batches() {
-    let bridge = make_bridge();
-    let config = make_config().with_blocks_per_batch(NonZeroU32::new(2).expect("batch"));
+    let bridge = make_observer_bridge();
+    let config =
+        make_bitcoin_observer_config().with_blocks_per_batch(NonZeroU32::new(2).expect("batch"));
     let params = make_bitcoin_params(&[(&bridge, 1)]);
     let mut fixture = BitcoinObserverFixture::new(
         bridge,
@@ -499,7 +507,7 @@ async fn observer_reverts_exactly_the_retained_depth() {
     let mut fixture = make_fixture();
     fixture.bitcoin_source.append_empty(10);
     let original = fixture.poll().await.expect("original chain");
-    let depth = make_config().reorg_safe_depth().get();
+    let depth = make_bitcoin_observer_config().reorg_safe_depth().get();
     fixture.bitcoin_source.truncate(10 - depth);
     fixture.bitcoin_source.append_empty(depth);
 
@@ -544,7 +552,7 @@ async fn observer_prunes_lower_depth_without_new_blocks() {
     // Changing only the retention depth must prune on the first idle poll after restart.
     fixture.restart(
         make_bitcoin_params(&[(&fixture.bridge, 1)]),
-        make_config().with_reorg_safe_depth(NonZeroU32::new(2).expect("depth")),
+        make_bitcoin_observer_config().with_reorg_safe_depth(NonZeroU32::new(2).expect("depth")),
     );
     assert_eq!(fixture.poll().await.expect("prune on restart"), before);
     assert!(fixture
@@ -562,13 +570,17 @@ async fn observer_prunes_lower_depth_without_new_blocks() {
 #[tokio::test]
 async fn observer_depth_increase_retains_new_history() {
     let mut fixture = make_fixture();
-    let short_config = make_config().with_reorg_safe_depth(NonZeroU32::new(2).expect("depth"));
+    let short_config =
+        make_bitcoin_observer_config().with_reorg_safe_depth(NonZeroU32::new(2).expect("depth"));
     fixture.restart(make_bitcoin_params(&[(&fixture.bridge, 1)]), short_config);
     fixture.bitcoin_source.append_empty(10);
     fixture.poll().await.expect("short history");
 
     // A larger window grows forward from the surviving history; old deletions stay deleted.
-    fixture.restart(make_bitcoin_params(&[(&fixture.bridge, 1)]), make_config());
+    fixture.restart(
+        make_bitcoin_params(&[(&fixture.bridge, 1)]),
+        make_bitcoin_observer_config(),
+    );
     fixture.bitcoin_source.append_empty(2);
     fixture.poll().await.expect("grow history");
     assert!(fixture
@@ -590,17 +602,20 @@ async fn observer_depth_increase_retains_new_history() {
 
 #[tokio::test]
 async fn observer_depth_increase_cannot_restore_pruned_history() {
-    let bridge = make_bridge();
+    let bridge = make_observer_bridge();
     let params = make_bitcoin_params(&[(&bridge, 1)]);
     let mut fixture = BitcoinObserverFixture::new(
         bridge,
         TestUserWallet::new(TEST_WALLET_SEED),
         params,
-        make_config().with_reorg_safe_depth(NonZeroU32::new(2).expect("depth")),
+        make_bitcoin_observer_config().with_reorg_safe_depth(NonZeroU32::new(2).expect("depth")),
     );
     fixture.bitcoin_source.append_empty(10);
     fixture.poll().await.expect("short history");
-    fixture.restart(make_bitcoin_params(&[(&fixture.bridge, 1)]), make_config());
+    fixture.restart(
+        make_bitcoin_params(&[(&fixture.bridge, 1)]),
+        make_bitcoin_observer_config(),
+    );
     // Three reversions fit the new depth, but the oldest required manifest was already pruned.
     fixture.bitcoin_source.truncate(7);
     fixture.bitcoin_source.append_empty(3);
@@ -711,7 +726,10 @@ async fn observer_restart_rescans_uncommitted_block() {
     assert_eq!(saved.last_processed_block.expect("tip").height, 1);
 
     // A new observer must process block 2 exactly once.
-    fixture.restart(make_bitcoin_params(&[(&fixture.bridge, 1)]), make_config());
+    fixture.restart(
+        make_bitcoin_params(&[(&fixture.bridge, 1)]),
+        make_bitcoin_observer_config(),
+    );
     let status = fixture
         .poll()
         .await
@@ -741,7 +759,10 @@ async fn observer_restart_resumes_after_committed_write_error() {
     assert_eq!(saved.last_processed_block.expect("committed tip").height, 2);
 
     // A fatal storage error stops the old observer; a restart uses the surviving commit.
-    fixture.restart(make_bitcoin_params(&[(&fixture.bridge, 1)]), make_config());
+    fixture.restart(
+        make_bitcoin_params(&[(&fixture.bridge, 1)]),
+        make_bitcoin_observer_config(),
+    );
     let status = fixture
         .poll()
         .await
@@ -921,7 +942,10 @@ async fn observer_rejects_stored_network_mismatch() {
         .db
         .put_observer_state(&state)
         .expect("simulate different network metadata");
-    fixture.restart(make_bitcoin_params(&[(&fixture.bridge, 1)]), make_config());
+    fixture.restart(
+        make_bitcoin_params(&[(&fixture.bridge, 1)]),
+        make_bitcoin_observer_config(),
+    );
     assert!(matches!(
         fixture.poll().await,
         Err(BitcoinObserverError::StoredGenesisMismatch)
@@ -931,7 +955,7 @@ async fn observer_rejects_stored_network_mismatch() {
 
 #[tokio::test]
 async fn observer_rejects_node_network_mismatch() {
-    let bridge = make_bridge();
+    let bridge = make_observer_bridge();
     let params =
         BitcoinParams::from_toml(&make_params_toml(&[(&bridge, 1)]).replace("regtest", "signet"))
             .expect("signet params");
@@ -939,7 +963,7 @@ async fn observer_rejects_node_network_mismatch() {
         bridge,
         TestUserWallet::new(TEST_WALLET_SEED),
         params,
-        make_config(),
+        make_bitcoin_observer_config(),
     );
     assert!(matches!(
         fixture.poll().await,
@@ -953,7 +977,7 @@ async fn observer_rejects_node_network_mismatch() {
 
 #[tokio::test]
 async fn observer_rejects_changed_params_after_sled_reopen() {
-    let bridge = make_bridge();
+    let bridge = make_observer_bridge();
     let bitcoin_source = MockBitcoinSource::default();
     bitcoin_source.append_empty(2);
     let path = make_unique_db_path("observer_changed_params");
@@ -964,7 +988,7 @@ async fn observer_rejects_changed_params_after_sled_reopen() {
             Arc::new(db),
             Arc::new(bitcoin_source.clone()),
             Arc::new(make_bitcoin_params(&[(&bridge, 1)])),
-            make_config(),
+            make_bitcoin_observer_config(),
             OBSERVER_MAX_TX_CONFIRMATIONS,
         );
         observer.poll().await.expect("initial scan");
@@ -978,7 +1002,7 @@ async fn observer_rejects_changed_params_after_sled_reopen() {
         Arc::new(db),
         Arc::new(bitcoin_source),
         Arc::new(make_bitcoin_params(&[(&changed, 1)])),
-        make_config(),
+        make_bitcoin_observer_config(),
         OBSERVER_MAX_TX_CONFIRMATIONS,
     );
     assert!(matches!(
@@ -999,7 +1023,7 @@ async fn observer_rejects_changed_params_after_sled_reopen() {
 
 #[tokio::test]
 async fn observer_restores_requests_and_progress_after_sled_reopen() {
-    let bridge = make_bridge();
+    let bridge = make_observer_bridge();
     let user_wallet = TestUserWallet::new(TEST_WALLET_SEED);
     let request_tx = user_wallet.make_request(bridge.params(), 0);
     let bitcoin_source = MockBitcoinSource::default();
@@ -1012,7 +1036,7 @@ async fn observer_restores_requests_and_progress_after_sled_reopen() {
             Arc::new(db),
             Arc::new(bitcoin_source.clone()),
             Arc::new(make_bitcoin_params(&[(&bridge, 1)])),
-            make_config(),
+            make_bitcoin_observer_config(),
             OBSERVER_MAX_TX_CONFIRMATIONS,
         );
         observer.poll().await.expect("observe request");
@@ -1025,7 +1049,7 @@ async fn observer_restores_requests_and_progress_after_sled_reopen() {
         Arc::new(db),
         Arc::new(bitcoin_source),
         Arc::new(make_bitcoin_params(&[(&bridge, 1)])),
-        make_config(),
+        make_bitcoin_observer_config(),
         OBSERVER_MAX_TX_CONFIRMATIONS,
     );
     observer.poll().await.expect("resume at deposit block");
@@ -1044,11 +1068,11 @@ async fn observer_restores_requests_and_progress_after_sled_reopen() {
 
 #[test]
 fn observer_checks_first_sync_lookback_overflow() {
-    let bridge = make_bridge();
+    let bridge = make_observer_bridge();
     assert!(matches!(
         initial_scan_height(
             &make_bitcoin_params(&[(&bridge, 1)]),
-            &make_config(),
+            &make_bitcoin_observer_config(),
             u64::MAX,
             100
         ),
@@ -1056,22 +1080,14 @@ fn observer_checks_first_sync_lookback_overflow() {
     ));
 }
 
-fn make_bridge() -> TestBridgeOperators {
-    TestBridgeOperators::new(TEST_MAGIC, TEST_DEPOSIT_AMOUNT, OBSERVER_RECOVERY_DELAY)
-}
-
-fn make_config() -> BitcoinObserverConfig {
-    toml::from_str("").expect("observer defaults")
-}
-
 fn make_fixture() -> BitcoinObserverFixture {
-    let bridge = make_bridge();
+    let bridge = make_observer_bridge();
     let params = make_bitcoin_params(&[(&bridge, 1)]);
     BitcoinObserverFixture::new(
         bridge,
         TestUserWallet::new(TEST_WALLET_SEED),
         params,
-        make_config(),
+        make_bitcoin_observer_config(),
     )
 }
 

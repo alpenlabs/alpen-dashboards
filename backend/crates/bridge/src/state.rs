@@ -94,6 +94,24 @@ impl BridgeMonitoringState {
         Ok(())
     }
 
+    pub(crate) async fn bridge_deposit_statuses(&self) -> BTreeMap<OutPoint, BridgeDepositStatus> {
+        self.cache.read().await.bridge_deposit_statuses().clone()
+    }
+
+    /// Replaces the deposit rows only if the bridge statuses used to derive them are still current.
+    pub(crate) async fn replace_deposits(
+        &self,
+        bridge_statuses: &BTreeMap<OutPoint, BridgeDepositStatus>,
+        deposits: BTreeMap<OutPoint, DepositInfo>,
+    ) -> bool {
+        let mut cache = self.cache.write().await;
+        if cache.bridge_deposit_statuses() != bridge_statuses {
+            return false;
+        }
+        cache.replace_deposits(deposits);
+        true
+    }
+
     pub(crate) async fn select_deposit_info_candidates(
         &self,
         deposit_indices: &[DepositIdx],
@@ -113,23 +131,16 @@ impl BridgeMonitoringState {
         updates: Vec<DepositInfoUpdate>,
         max_confirmations: u64,
     ) -> DbResult<()> {
-        let mut cache_updates = Vec::new();
-        let mut terminal_deposit_indices_to_purge = Vec::new();
-
-        for update in updates {
-            match update.info.status {
-                DepositStatus::InProgress => {
-                    cache_updates.push((update.deposit_idx, update.info, None));
-                }
-                DepositStatus::Failed | DepositStatus::Complete => {
-                    if has_reached_confirmation_cutoff(update.confirmations, max_confirmations) {
-                        terminal_deposit_indices_to_purge.push(update.deposit_idx);
-                    } else {
-                        cache_updates.push((update.deposit_idx, update.info, update.confirmations));
-                    }
-                }
-            }
-        }
+        let terminal_deposit_indices_to_purge = updates
+            .iter()
+            .filter(|update| {
+                matches!(
+                    update.info.status,
+                    DepositStatus::Failed | DepositStatus::Complete
+                ) && has_reached_confirmation_cutoff(update.confirmations, max_confirmations)
+            })
+            .map(|update| update.deposit_idx)
+            .collect::<Vec<_>>();
 
         let current_cursor = {
             let cache = self.cache.read().await;
@@ -140,8 +151,6 @@ impl BridgeMonitoringState {
         status_db.put_deposit_info_cursor(next_cursor)?;
 
         let mut cache = self.cache.write().await;
-        cache.apply_deposit_updates(cache_updates);
-        cache.purge_deposits(terminal_deposit_indices_to_purge);
         cache.set_deposit_info_cursor(next_cursor);
         Ok(())
     }
@@ -368,15 +377,7 @@ impl BridgeMonitoringState {
 
         BridgeStatus {
             operators: cache.get_operators(),
-            deposits: cache
-                // Omit terminal rows whose confirmations reached `max_confirmations` or are unknown.
-                .filter_deposits(|_, info, confirmations| {
-                    !matches!(info.status, DepositStatus::Complete | DepositStatus::Failed)
-                        || is_below_confirmation_cutoff(confirmations, max_confirmations)
-                })
-                .into_iter()
-                .map(|(_, info)| info)
-                .collect(),
+            deposits: cache.deposits(),
             withdrawals: cache
                 // Complete withdrawals may be retained as reimbursement handoff state; omit
                 // them from this response at `max_confirmations` or when confirmations are unknown.
@@ -1329,36 +1330,25 @@ mod tests {
 
     #[tokio::test]
     async fn deposit_updates_persist_cursor_only() {
-        // Drive deposit transitions; rows stay in memory while only the cursor is persisted.
+        // Bridge polling advances only its cursor; deposit rows are derived separately.
         let fixture = BridgeStatusFixture::default();
         let in_progress = make_deposit_info(DepositStatus::InProgress);
         let complete = make_deposit_info(DepositStatus::Complete);
 
         fixture.apply_deposit_update(0, in_progress, None).await;
-
         let snapshot = fixture.snapshot();
         assert_eq!(snapshot.cursors.deposit_info, 0);
         assert!(snapshot.withdrawals.is_empty());
-        let deposits = fixture.bridge_status().await.deposits;
-        assert_eq!(deposits.len(), 1);
-        assert!(matches!(deposits[0].status, DepositStatus::InProgress));
 
-        // Terminal deposits remain included below the cutoff and disappear at it.
-        for (confirmations, included) in [
-            (TEST_MAX_CONFIRMATIONS - 1, true),
-            (TEST_MAX_CONFIRMATIONS, false),
-        ] {
+        // The cursor stays below the cutoff and passes a terminal deposit at it.
+        for (confirmations, cursor) in
+            [(TEST_MAX_CONFIRMATIONS - 1, 0), (TEST_MAX_CONFIRMATIONS, 1)]
+        {
             fixture
                 .apply_deposit_update(0, complete, Some(confirmations))
                 .await;
-            let deposits = fixture.bridge_status().await.deposits;
-            assert_eq!(deposits.len(), usize::from(included));
-            if included {
-                assert_eq!(
-                    deposits[0].deposit_request_txid,
-                    complete.deposit_request_txid
-                );
-            }
+            assert_eq!(fixture.snapshot().cursors.deposit_info, cursor);
+            assert!(fixture.bridge_status().await.deposits.is_empty());
         }
 
         let snapshot = fixture.snapshot();

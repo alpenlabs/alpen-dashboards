@@ -632,8 +632,11 @@ mod tests {
             status.operators[0].status,
             RpcOperatorStatus::Offline
         ));
-        assert_eq!(status.deposits.len(), 1);
-        assert!(matches!(status.deposits[0].status, DepositStatus::Complete));
+        assert!(status.deposits.is_empty());
+        assert!(matches!(
+            fixture.snapshot().bridge_deposit_statuses.as_slice(),
+            [(_, BridgeDepositStatus::Complete { .. })]
+        ));
     }
 
     // Verifies that RPC failures leave the dashboard's previously known statuses visible.
@@ -659,6 +662,7 @@ mod tests {
         fixture.index_withdrawal_event(1);
         let deposit = make_deposit_info(DepositStatus::Complete);
         fixture.apply_deposit_update(0, deposit, Some(1)).await;
+        fixture.seed_deposits(&[deposit]).await;
         let previous_withdrawal = fixture.seed_completed_withdrawal(1).await;
         fixture
             .apply_reimbursement_update(0, previous_reimbursement, None)
@@ -776,6 +780,7 @@ mod tests {
         fixture.index_withdrawal_event(1);
         let deposit = make_deposit_info(DepositStatus::Complete);
         fixture.apply_deposit_update(0, deposit, Some(1)).await;
+        fixture.seed_deposits(&[deposit]).await;
         fixture.seed_completed_withdrawal(1).await;
         fixture
             .apply_reimbursement_update(0, previous_reimbursement, None)
@@ -783,10 +788,11 @@ mod tests {
         let cursors = fixture.snapshot().cursors;
 
         // Successful completion answers with failed confirmations replace the old counts with
-        // unknown. Terminal rows are hidden, but remain eligible for the next poll.
+        // unknown. Terminal withdrawal and reimbursement rows are hidden, but remain eligible for
+        // the next poll; the separately derived deposit rows are unchanged.
         refresh_bridge_status(fixture.context()).await;
         let status = fixture.bridge_status().await;
-        assert!(status.deposits.is_empty());
+        assert_eq!(status.deposits.len(), 1);
         assert!(status.withdrawals.is_empty());
         assert!(status.reimbursements.is_empty());
         let snapshot = fixture.snapshot();
@@ -846,6 +852,7 @@ mod tests {
         pair_completed_deposits(&fixture, &[0]).await;
         let deposit = make_deposit_info(DepositStatus::Complete);
         fixture.apply_deposit_update(0, deposit, Some(1)).await;
+        fixture.seed_deposits(&[deposit]).await;
         let pairing_cursor = fixture.state().withdrawal_pairing_cursor().await;
 
         // Discovery fails, but the already paired withdrawal can complete and expose its claim.
@@ -922,6 +929,7 @@ mod tests {
         fixture.index_withdrawal_event(1);
         let deposit = make_deposit_info(DepositStatus::Complete);
         fixture.apply_deposit_update(0, deposit, Some(1)).await;
+        fixture.seed_deposits(&[deposit]).await;
         let before = fixture.snapshot();
 
         // The tip is unavailable: keep cached confirmations, but pair from bridge/indexed data.
@@ -996,6 +1004,9 @@ mod tests {
         fixture.index_withdrawal_event(1);
         fixture
             .apply_deposit_update(0, make_deposit_info(DepositStatus::InProgress), None)
+            .await;
+        fixture
+            .seed_deposits(&[make_deposit_info(DepositStatus::InProgress)])
             .await;
         assert_eq!(
             fixture
@@ -1078,6 +1089,9 @@ mod tests {
         fixture
             .apply_deposit_update(0, make_deposit_info(DepositStatus::InProgress), None)
             .await;
+        fixture
+            .seed_deposits(&[make_deposit_info(DepositStatus::InProgress)])
+            .await;
 
         refresh_bridge_status(fixture.context()).await;
         assert_eq!(db.writes(), 1);
@@ -1096,12 +1110,15 @@ mod tests {
             .iter()
             .any(|method| method == "stratabridge_withdrawalStatus"));
 
-        // Successful persistence on the next poll allows status expiry and cursor advancement.
+        // A successful write on the next poll advances the cursor; deposit rows are unchanged.
         refresh_bridge_status(fixture.context()).await;
         assert_eq!(db.writes(), 2);
         assert_eq!(fixture.snapshot().bridge_deposit_statuses.len(), 1);
         assert_eq!(fixture.snapshot().cursors.deposit_info, 1);
-        assert!(fixture.bridge_status().await.deposits.is_empty());
+        assert!(matches!(
+            fixture.bridge_status().await.deposits[0].status,
+            DepositStatus::InProgress
+        ));
     }
 
     #[tokio::test]
@@ -1307,6 +1324,7 @@ mod tests {
             let fixture = make_monitoring_fixture(&server);
             let deposit = make_deposit_info(DepositStatus::Complete);
             fixture.apply_deposit_update(0, deposit, Some(1)).await;
+            fixture.seed_deposits(&[deposit]).await;
 
             // Run the real loop: its first status poll must release HTTP waiters even when inputs fail.
             let manager = TaskManager::new(Handle::current());
@@ -1381,7 +1399,7 @@ mod tests {
     async fn bridge_status_is_served_after_first_poll() {
         let fixture = BridgeStatusFixture::default();
         let info = make_deposit_info(DepositStatus::Complete);
-        fixture.apply_deposit_update(0, info, Some(1)).await;
+        fixture.seed_deposits(&[info]).await;
         fixture.context().mark_initial_status_poll_completed();
 
         let status = get_bridge_status(Arc::clone(fixture.context()))
@@ -1407,7 +1425,7 @@ mod tests {
         );
 
         let info = make_deposit_info(DepositStatus::Complete);
-        fixture.apply_deposit_update(0, info, Some(1)).await;
+        fixture.seed_deposits(&[info]).await;
         fixture.context().mark_initial_status_poll_completed();
 
         let status = request.await.expect("bridge status").0;

@@ -2,6 +2,7 @@ mod bridge_rpc;
 mod cache;
 mod context;
 mod db;
+mod deposit_status;
 mod l1;
 mod state;
 mod status;
@@ -22,6 +23,7 @@ pub use db::{
     },
     BitcoinObserverDbSled, BridgeStatusDbSled, WithdrawalIndexerDbSled,
 };
+pub use deposit_status::deposit_status_monitoring_task;
 pub use l1::{
     esplora::{EsploraClient, EsploraError},
     observer::{task::run_bitcoin_observer, BitcoinObserverStatus},
