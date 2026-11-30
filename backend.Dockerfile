@@ -9,7 +9,6 @@ COPY backend/Cargo.toml backend/Cargo.lock ./
 COPY backend/bin/dashboard/Cargo.toml ./bin/dashboard/
 COPY backend/crates/bridge/Cargo.toml ./crates/bridge/
 COPY backend/crates/config/Cargo.toml ./crates/config/
-COPY backend/crates/network/Cargo.toml ./crates/network/
 COPY backend/crates/utils/Cargo.toml ./crates/utils/
 
 RUN cargo fetch --locked

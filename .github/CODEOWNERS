@@ -15,7 +15,6 @@ README.md
 
 # Modules
 backend/src/main.rs @purusang
-backend/src/network/* @purusang
 backend/src/bridge/*
 backend/src/utils/* @purusang
 frontend/* @purusang

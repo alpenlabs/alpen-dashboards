@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use strata_retry::RetryConfig;
 
-/// Request retry settings used by network and bridge monitoring.
+/// Request retry settings used by bridge monitoring.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct RequestRetryConfig {
