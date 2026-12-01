@@ -6,7 +6,7 @@ use anyhow::Result;
 use bitcoin::{Block, BlockHash};
 use bitcoind_async_client::error::ClientError;
 use status_config::{
-    test_utils::{make_bitcoin_observer_config, make_bridge_config, LOCAL_ESPLORA_URL},
+    test_utils::{make_bitcoin_observer_config, make_bridge_config},
     BitcoinObserverConfig,
 };
 use strata_identifiers::L1Height;
@@ -116,7 +116,7 @@ fn make_context<R>(
     config: BitcoinObserverConfig,
 ) -> BridgeMonitoringContext<R> {
     BridgeMonitoringContext::new(
-        make_bridge_config(LOCAL_ESPLORA_URL, &[], None),
+        make_bridge_config(&[], None),
         config,
         Arc::new(make_bitcoin_params(&[(&make_observer_bridge(), 1)])),
         Arc::new(source),

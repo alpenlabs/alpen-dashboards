@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
-use strata_primitives::L1Height;
+use strata_identifiers::L1BlockCommitment;
 use tracing::warn;
 
 use super::{
     bridge_rpc::{self, RpcClientManager},
     db::traits::WithdrawalIndexerDb,
-    l1::esplora::EsploraClient,
+    l1::rpc::{transaction_confirmations, BitcoinTransactionSource},
     state::WithdrawalInfoUpdate,
     types::{WithdrawalInfo, WithdrawalPairing, WithdrawalStatus},
     withdrawal_requests,
@@ -21,8 +21,8 @@ use super::{
 pub(crate) async fn get_withdrawal_updates(
     rpc_manager: &RpcClientManager,
     withdrawal_index: &(impl WithdrawalIndexerDb + ?Sized),
-    esplora_client: &EsploraClient,
-    chain_tip_height: L1Height,
+    btc_client: &impl BitcoinTransactionSource,
+    tip: L1BlockCommitment,
     candidates: &[WithdrawalPairing],
     batch_size: usize,
 ) -> Vec<WithdrawalInfoUpdate> {
@@ -76,10 +76,7 @@ pub(crate) async fn get_withdrawal_updates(
                 let Some(fulfillment_txid) = info.fulfillment_txid else {
                     continue;
                 };
-                match esplora_client
-                    .get_tx_confirmations(fulfillment_txid, chain_tip_height)
-                    .await
-                {
+                match transaction_confirmations(btc_client, fulfillment_txid, tip).await {
                     Ok(confirmations) => Some(confirmations),
                     Err(error) => {
                         warn!(
