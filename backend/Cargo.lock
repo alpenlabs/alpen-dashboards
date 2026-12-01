@@ -1541,7 +1541,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3464,7 +3464,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3891,7 +3891,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3971,7 +3971,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs 1.0.10",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4700,7 +4700,7 @@ dependencies = [
  "strata-bridge-tx-graph",
  "strata-btc-types 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
  "strata-identifiers 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
- "strata-l1-txfmt",
+ "strata-l1-txfmt 0.6.0",
  "strata-primitives",
  "strata-retry",
  "strata-tasks",
@@ -4853,7 +4853,7 @@ dependencies = [
  "strata-btc-types 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
  "strata-btc-verification",
  "strata-identifiers 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
- "strata-l1-txfmt",
+ "strata-l1-txfmt 0.1.0",
  "strata-merkle",
  "strata-msg-fmt",
  "thiserror 2.0.21",
@@ -4905,7 +4905,7 @@ dependencies = [
  "strata-asm-bridge-types",
  "strata-asm-checkpoint-types",
  "strata-btc-verification",
- "strata-l1-txfmt",
+ "strata-l1-txfmt 0.1.0",
  "thiserror 2.0.21",
 ]
 
@@ -4970,7 +4970,7 @@ dependencies = [
  "strata-crypto 0.3.0-alpha.1 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
  "strata-identifiers 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
  "strata-l1-envelope-fmt",
- "strata-l1-txfmt",
+ "strata-l1-txfmt 0.1.0",
  "strata-predicate",
  "thiserror 2.0.21",
 ]
@@ -5039,7 +5039,7 @@ dependencies = [
  "strata-btc-types 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
  "strata-codec 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
  "strata-crypto 0.3.0-alpha.1 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
- "strata-l1-txfmt",
+ "strata-l1-txfmt 0.1.0",
  "thiserror 2.0.21",
 ]
 
@@ -5100,7 +5100,7 @@ dependencies = [
  "strata-codec 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
  "strata-codec-utils",
  "strata-l1-envelope-fmt",
- "strata-l1-txfmt",
+ "strata-l1-txfmt 0.1.0",
  "thiserror 2.0.21",
 ]
 
@@ -5130,7 +5130,7 @@ dependencies = [
  "strata-asm-manifest-types",
  "strata-btc-verification",
  "strata-identifiers 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
- "strata-l1-txfmt",
+ "strata-l1-txfmt 0.1.0",
  "strata-merkle",
  "tree_hash 0.17.0",
  "tree_hash_derive 0.17.0",
@@ -5146,7 +5146,7 @@ dependencies = [
  "strata-asm-common",
  "strata-btc-verification",
  "strata-identifiers 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
- "strata-l1-txfmt",
+ "strata-l1-txfmt 0.1.0",
 ]
 
 [[package]]
@@ -5161,7 +5161,7 @@ dependencies = [
  "secp256k1 0.29.1",
  "serde",
  "strata-bridge-primitives",
- "strata-l1-txfmt",
+ "strata-l1-txfmt 0.1.0",
  "strata-logging",
  "strata-predicate",
  "thiserror 2.0.21",
@@ -5349,7 +5349,7 @@ dependencies = [
  "strata-bridge-p2p-types",
  "strata-bridge-primitives",
  "strata-bridge-tx-graph",
- "strata-l1-txfmt",
+ "strata-l1-txfmt 0.1.0",
  "strata-mosaic-client-api",
  "strata-predicate",
  "thiserror 2.0.21",
@@ -5371,7 +5371,7 @@ dependencies = [
  "strata-asm-proto-bridge-txs",
  "strata-bridge-connectors",
  "strata-bridge-primitives",
- "strata-l1-txfmt",
+ "strata-l1-txfmt 0.1.0",
  "tracing",
 ]
 
@@ -5607,7 +5607,7 @@ source = "git+https://github.com/alpenlabs/strata-common?tag=v0.4.0#fc71f121d899
 dependencies = [
  "bitcoin",
  "strata-identifiers 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
- "strata-l1-txfmt",
+ "strata-l1-txfmt 0.1.0",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -5616,6 +5616,17 @@ dependencies = [
 name = "strata-l1-txfmt"
 version = "0.1.0"
 source = "git+https://github.com/alpenlabs/strata-common?tag=v0.4.0#fc71f121d8990af0e56c2da436754b0b1fd304e0"
+dependencies = [
+ "arbitrary",
+ "bitcoin",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "strata-l1-txfmt"
+version = "0.6.0"
+source = "git+https://github.com/alpenlabs/strata-common?tag=v0.6.0#80bf497552e631886aaa3f9c3326c4098266a975"
 dependencies = [
  "arbitrary",
  "bitcoin",
@@ -5905,7 +5916,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6700,7 +6711,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
