@@ -1,14 +1,27 @@
-use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use tracing::{debug, trace};
 
-use crate::{BridgeMonitoringConfig, NetworkMonitoringConfig, WithdrawalIndexerConfig};
+use serde::{Deserialize, Serialize};
+use tracing::debug;
+
+use crate::{
+    BitcoinConfig, BitcoinObserverConfig, BridgeMonitoringConfig, NetworkMonitoringConfig,
+    WithdrawalIndexerConfig,
+};
 
 /// Main configuration struct containing all application settings
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Config {
     /// Base directory for persisted dashboard data.
     datadir: PathBuf,
+
+    /// Path to the bridge parameters file.
+    params_path: PathBuf,
+
+    /// Bitcoin node connection settings.
+    bitcoin: BitcoinConfig,
+
+    /// Bitcoin block-observer settings.
+    bitcoin_observer: BitcoinObserverConfig,
 
     /// API server configuration
     server: ApiServerConfig,
@@ -21,6 +34,49 @@ pub struct Config {
 
     /// Withdrawal-intent indexer configuration
     withdrawal_indexer: WithdrawalIndexerConfig,
+}
+
+impl Config {
+    /// Load configuration from the specified path
+    ///
+    /// # Panics
+    ///
+    /// Panics if the file cannot be read or does not contain a valid TOML configuration.
+    pub fn load_from_path(path: &str) -> Self {
+        parse_toml::<Config>(path)
+    }
+
+    pub fn datadir(&self) -> &Path {
+        &self.datadir
+    }
+
+    pub fn params_path(&self) -> &Path {
+        &self.params_path
+    }
+
+    pub fn bitcoin(&self) -> &BitcoinConfig {
+        &self.bitcoin
+    }
+
+    pub fn bitcoin_observer(&self) -> &BitcoinObserverConfig {
+        &self.bitcoin_observer
+    }
+
+    pub fn server(&self) -> &ApiServerConfig {
+        &self.server
+    }
+
+    pub fn network(&self) -> &NetworkMonitoringConfig {
+        &self.network
+    }
+
+    pub fn bridge(&self) -> &BridgeMonitoringConfig {
+        &self.bridge
+    }
+
+    pub fn withdrawal_indexer(&self) -> &WithdrawalIndexerConfig {
+        &self.withdrawal_indexer
+    }
 }
 
 /// Configuration for the API server
@@ -45,37 +101,6 @@ impl ApiServerConfig {
     }
 }
 
-impl Config {
-    /// Load configuration from the specified path
-    ///
-    /// # Panics
-    ///
-    /// Panics if the file cannot be read or does not contain a valid TOML configuration.
-    pub fn load_from_path(path: &str) -> Self {
-        parse_toml::<Config>(path)
-    }
-
-    pub fn datadir(&self) -> &Path {
-        &self.datadir
-    }
-
-    pub fn server(&self) -> &ApiServerConfig {
-        &self.server
-    }
-
-    pub fn network(&self) -> &NetworkMonitoringConfig {
-        &self.network
-    }
-
-    pub fn bridge(&self) -> &BridgeMonitoringConfig {
-        &self.bridge
-    }
-
-    pub fn withdrawal_indexer(&self) -> &WithdrawalIndexerConfig {
-        &self.withdrawal_indexer
-    }
-}
-
 /// Reads and parses a TOML file from the given path into the given type `T`.
 ///
 /// # Panics
@@ -90,8 +115,6 @@ where
     // Code borrowed from strata-bridge: https://github.com/alpenlabs/strata-bridge
     std::fs::read_to_string(path)
         .map(|p| {
-            trace!(?p, "read file");
-
             let parsed = toml::from_str::<T>(&p).unwrap_or_else(|e| {
                 panic!("failed to parse TOML file: {e:?}");
             });
@@ -111,6 +134,14 @@ mod tests {
     fn make_config_toml() -> &'static str {
         r#"
 datadir = "data"
+params_path = "bridge-params.toml"
+
+[bitcoin]
+rpc_url = "http://127.0.0.1:18443"
+rpc_user = "test-rpc-user"
+rpc_password = "test-rpc-password"
+
+[bitcoin_observer]
 
 [server]
 host = "127.0.0.1"
@@ -167,6 +198,35 @@ withdrawal_denomination_sats = 100000000
         toml::from_str(make_config_toml()).expect("parse configured settings")
     }
 
+    fn assert_missing_field_is_rejected(field: &str) {
+        let mut input: toml::Table = toml::from_str(make_config_toml()).expect("config table");
+        input.remove(field).expect("required field in fixture");
+        let error = input
+            .try_into::<Config>()
+            .expect_err("missing required input");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("missing field `{field}`")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn config_requires_params_path() {
+        assert_missing_field_is_rejected("params_path");
+    }
+
+    #[test]
+    fn config_requires_bitcoin_connection() {
+        assert_missing_field_is_rejected("bitcoin");
+    }
+
+    #[test]
+    fn config_requires_bitcoin_observer() {
+        assert_missing_field_is_rejected("bitcoin_observer");
+    }
+
     #[test]
     fn config_preserves_settings_across_toml_roundtrip() {
         let config = make_config();
@@ -195,6 +255,11 @@ withdrawal_denomination_sats = 100000000
         let config = make_config();
         // Each public accessor must return the configured value, including the nested retry policy.
         assert_eq!(config.datadir(), Path::new("data"));
+        assert_eq!(config.params_path(), Path::new("bridge-params.toml"));
+        assert_eq!(config.bitcoin().rpc_url(), "http://127.0.0.1:18443");
+        assert_eq!(config.bitcoin().rpc_user(), "test-rpc-user");
+        assert_eq!(config.bitcoin().rpc_password(), "test-rpc-password");
+        assert_eq!(config.bitcoin_observer().poll_interval_s(), 10);
         assert_eq!(config.server().host(), "127.0.0.1");
         assert_eq!(config.server().port(), 8080);
         assert_eq!(
@@ -264,10 +329,18 @@ withdrawal_denomination_sats = 100000000
 
     #[test]
     fn config_uses_defaults_for_omitted_optional_settings() {
-        // Minimal existing config files remain valid when new optional settings are added.
+        // Required sections can omit settings that have defaults.
         let config: Config = toml::from_str(
             r#"
 datadir = "data"
+params_path = "bridge-params.toml"
+
+[bitcoin]
+rpc_url = "http://127.0.0.1:18443"
+rpc_user = "test-rpc-user"
+rpc_password = "test-rpc-password"
+
+[bitcoin_observer]
 
 [server]
 host = "127.0.0.1"

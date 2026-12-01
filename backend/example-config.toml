@@ -1,5 +1,24 @@
 # Dashboard backend configuration
-datadir = "data"
+datadir     = "data"
+params_path = "bridge-params.toml"
+
+# Bitcoin Core RPC connection
+[bitcoin]
+  request_timeout_s = 30
+  rpc_password      = "replace-with-rpc-password"
+  rpc_url           = "http://localhost:8332"
+  rpc_user          = "bitcoin"
+
+  [bitcoin.retry]
+    base_delay_ms = 2_000
+    max_delay_ms  = 5_000
+    max_retries   = 3
+
+# Bitcoin block observation
+[bitcoin_observer]
+  blocks_per_batch = 64
+  poll_interval_s  = 10
+  reorg_safe_depth = 6
 
 # API server configuration
 [server]
