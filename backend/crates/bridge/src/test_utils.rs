@@ -1,6 +1,10 @@
 //! Shared constants, config, row factories and monitoring fixture for bridge tests.
 
-use std::sync::Arc;
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use bitcoin::{hashes::Hash, Txid};
 pub(crate) use status_config::test_utils::TEST_MAX_CONFIRMATIONS;
@@ -214,6 +218,15 @@ impl BridgeStatusFixture {
             .await;
         info
     }
+}
+
+/// Returns a unique temporary database path prefixed by the test name.
+pub(crate) fn make_unique_db_path(test_name: &str) -> PathBuf {
+    let now_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("current time must be >= UNIX_EPOCH")
+        .as_nanos();
+    std::env::temp_dir().join(format!("{test_name}_{}_{}", std::process::id(), now_nanos))
 }
 
 pub(crate) fn make_retry_config() -> RetryConfig {

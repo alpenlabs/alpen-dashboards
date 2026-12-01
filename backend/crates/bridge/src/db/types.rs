@@ -1,7 +1,9 @@
 //! Types shared by DB traits and implementations.
 
+use bitcoin::{hashes::sha256, BlockHash};
 use serde::{Deserialize, Serialize};
 use strata_bridge_primitives::types::DepositIdx;
+use strata_identifiers::L1BlockCommitment;
 use strata_primitives::buf::Buf32;
 
 use crate::types::{
@@ -166,4 +168,28 @@ impl DbWithdrawalRequestRow {
     pub fn new(seq: u64, request: DbWithdrawalRequest) -> Self {
         Self { seq, request }
     }
+}
+
+/// Network and parsed protocol parameters bound to stored observations.
+/// Changing any of these requires an explicit rescan into a new database.
+// Only tests store observer state until the Bitcoin observer writes it.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BitcoinObserverDbMetadata {
+    /// Genesis block hash identifying the Bitcoin network.
+    pub(crate) genesis_hash: BlockHash,
+    /// Hash of the bridge parameters the stored observations were validated with.
+    pub(crate) params_hash: sha256::Hash,
+}
+
+/// Persisted observer state; the block advances atomically with its observations.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BitcoinObserverState {
+    /// Network and parameters the stored observations belong to.
+    pub(crate) metadata: BitcoinObserverDbMetadata,
+    /// Last processed block or initial scan anchor, if set.
+    pub(crate) last_processed_block: Option<L1BlockCommitment>,
+    /// Observer-supplied counter, stored atomically with each block application and rollback.
+    pub(crate) revision: u64,
 }

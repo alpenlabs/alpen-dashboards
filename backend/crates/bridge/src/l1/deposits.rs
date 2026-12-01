@@ -5,8 +5,9 @@ use bitcoin::{
     taproot::Signature,
     Amount, OutPoint, ScriptBuf, Transaction, Txid, Witness, XOnlyPublicKey,
 };
+use serde::{Deserialize, Serialize};
 use strata_asm_common::TxInputRef;
-use strata_asm_proto_bridge_v1_txs::{
+use strata_asm_proto_bridge_txs::{
     constants::BridgeTxType,
     deposit::{parse_deposit_tx, DepositInfo},
     deposit_request::{
@@ -14,7 +15,7 @@ use strata_asm_proto_bridge_v1_txs::{
         DepositRequestInfo, DRT_OUTPUT_INDEX,
     },
     errors::TxStructureError,
-    BRIDGE_V1_SUBPROTOCOL_ID,
+    BRIDGE_SUBPROTOCOL_ID,
 };
 use strata_bridge_tx_graph::transactions::deposit::DepositTx;
 use strata_l1_txfmt::{MagicBytes, ParseConfig, TagDataRef, TxFmtError};
@@ -157,7 +158,7 @@ impl DepositParser {
         let info = parse_drt(tx)?;
         validate_request(&info, &self.params)?;
         Ok(Some(DepositRequest {
-            outpoint: OutPoint::new(tx.compute_txid(), DRT_OUTPUT_INDEX as u32),
+            outpoint: deposit_request_outpoint(tx.compute_txid()),
             magic: self.params.magic,
             info,
         }))
@@ -237,7 +238,7 @@ impl DepositRequest {
 }
 
 /// Classification of a transaction that spends a validated request output.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum DepositSpend {
     /// Bridge deposit transaction using the covenant's key-spend path.
     Deposit { txid: Txid, deposit_idx: u32 },
@@ -274,9 +275,14 @@ fn parse_tx_tag<'tx>(
         Err(error) => return Err(error.into()),
     };
     Ok(
-        (tag.subproto_id() == BRIDGE_V1_SUBPROTOCOL_ID && tag.tx_type() == tx_type as u8)
+        (tag.subproto_id() == BRIDGE_SUBPROTOCOL_ID && tag.tx_type() == tx_type as u8)
             .then_some(tag),
     )
+}
+
+/// Returns the protocol request output for a deposit-request transaction.
+pub(crate) fn deposit_request_outpoint(txid: Txid) -> OutPoint {
+    OutPoint::new(txid, DRT_OUTPUT_INDEX as u32)
 }
 
 fn validate_request(info: &DepositRequestInfo, params: &DepositParams) -> Result<(), DepositError> {
@@ -326,9 +332,9 @@ fn validate_deposit(
 #[cfg(test)]
 mod tests {
     use bitcoin::{Amount, OutPoint, ScriptBuf, TxIn, Witness};
-    use strata_asm_proto_bridge_v1_txs::{
+    use strata_asm_proto_bridge_txs::{
         constants::BridgeTxType, deposit::DepositTxHeaderAux, deposit_request::DRT_OUTPUT_INDEX,
-        BRIDGE_V1_SUBPROTOCOL_ID,
+        BRIDGE_SUBPROTOCOL_ID,
     };
     use strata_bridge_tx_graph::transactions::deposit::DepositTx;
     use strata_l1_txfmt::{extract_tx_magic_and_tag, MagicBytes, TagData};
@@ -376,17 +382,17 @@ mod tests {
         for (magic, subprotocol, tx_type) in [
             (
                 MagicBytes::new(*b"OTHR"),
-                BRIDGE_V1_SUBPROTOCOL_ID,
+                BRIDGE_SUBPROTOCOL_ID,
                 BridgeTxType::DepositRequest as u8,
             ),
             (
                 bridge.params().magic(),
-                BRIDGE_V1_SUBPROTOCOL_ID + 1,
+                BRIDGE_SUBPROTOCOL_ID + 1,
                 BridgeTxType::DepositRequest as u8,
             ),
             (
                 bridge.params().magic(),
-                BRIDGE_V1_SUBPROTOCOL_ID,
+                BRIDGE_SUBPROTOCOL_ID,
                 BridgeTxType::Deposit as u8,
             ),
         ] {
@@ -440,7 +446,7 @@ mod tests {
             &mut tx,
             bridge.params().magic(),
             TagData::new(
-                BRIDGE_V1_SUBPROTOCOL_ID,
+                BRIDGE_SUBPROTOCOL_ID,
                 BridgeTxType::DepositRequest as u8,
                 vec![0; 31],
             )
@@ -463,7 +469,7 @@ mod tests {
             &mut tx,
             bridge.params().magic(),
             TagData::new(
-                BRIDGE_V1_SUBPROTOCOL_ID,
+                BRIDGE_SUBPROTOCOL_ID,
                 BridgeTxType::DepositRequest as u8,
                 vec![0xff; 32],
             )
@@ -581,7 +587,7 @@ mod tests {
                 .parse_deposit_request(&request_tx)
                 .expect("valid request")
                 .expect("deposit request");
-            let tx = bridge.make_deposit(&request_tx);
+            let tx = bridge.make_deposit(&request_tx, TEST_DEPOSIT_INDEX);
             let result = parser
                 .parse_deposit_request_spend(&request, &tx)
                 .expect("valid DT")
@@ -617,8 +623,8 @@ mod tests {
             first_request.outpoint().txid,
             second_request.outpoint().txid
         );
-        let first_spend = bridge.make_deposit(&first_request_tx);
-        let second_spend = bridge.make_deposit(&second_request_tx);
+        let first_spend = bridge.make_deposit(&first_request_tx, TEST_DEPOSIT_INDEX);
+        let second_spend = bridge.make_deposit(&second_request_tx, TEST_DEPOSIT_INDEX + 1);
 
         // Each spend is accepted for its own request and ignored for the other request.
         assert!(matches!(
@@ -649,7 +655,7 @@ mod tests {
             .parse_deposit_request(&request_tx)
             .expect("valid request")
             .expect("deposit request");
-        let mut tx = bridge.make_deposit(&request_tx);
+        let mut tx = bridge.make_deposit(&request_tx, TEST_DEPOSIT_INDEX);
         // Even another output of the same DRT is a different deposit identity.
         tx.input[0].previous_output.vout += 1;
         assert!(parser
@@ -673,11 +679,16 @@ mod tests {
             .parse_deposit_request(&request_tx)
             .expect("valid request")
             .expect("deposit request");
-        let mut tx = bridge.make_deposit(&request_tx);
+        let other_request_tx = user_wallet.make_request(bridge.params(), 1);
+        let mut tx = bridge.make_deposit(&request_tx, TEST_DEPOSIT_INDEX);
+        // ASM requires the first input to spend a request output; this one belongs to another DRT.
         tx.input.insert(
             0,
             TxIn {
-                previous_output: OutPoint::null(),
+                previous_output: OutPoint::new(
+                    other_request_tx.compute_txid(),
+                    DRT_OUTPUT_INDEX as u32,
+                ),
                 ..Default::default()
             },
         );
@@ -697,12 +708,12 @@ mod tests {
             .parse_deposit_request(&request_tx)
             .expect("valid request")
             .expect("deposit request");
-        let mut tx = bridge.make_deposit(&request_tx);
+        let mut tx = bridge.make_deposit(&request_tx, TEST_DEPOSIT_INDEX);
         set_header(
             &mut tx,
             bridge.params().magic(),
             TagData::new(
-                BRIDGE_V1_SUBPROTOCOL_ID,
+                BRIDGE_SUBPROTOCOL_ID,
                 BridgeTxType::Deposit as u8,
                 vec![0; 5],
             )
@@ -712,7 +723,7 @@ mod tests {
             parser.parse_deposit_request_spend(&request, &tx),
             Err(DepositError::Structure(_))
         ));
-        let mut tx = bridge.make_deposit(&request_tx);
+        let mut tx = bridge.make_deposit(&request_tx, TEST_DEPOSIT_INDEX);
         tx.output.pop();
         assert!(matches!(
             parser.parse_deposit_request_spend(&request, &tx),
@@ -734,14 +745,14 @@ mod tests {
             Amount::from_sat(1),
             bridge.params().deposit_amount() + Amount::ONE_SAT,
         ] {
-            let mut tx = bridge.make_deposit(&request_tx);
+            let mut tx = bridge.make_deposit(&request_tx, TEST_DEPOSIT_INDEX);
             tx.output[1].value = amount;
             assert!(matches!(
                 parser.parse_deposit_request_spend(&request, &tx),
                 Err(DepositError::DepositAmountMismatch)
             ));
         }
-        let mut tx = bridge.make_deposit(&request_tx);
+        let mut tx = bridge.make_deposit(&request_tx, TEST_DEPOSIT_INDEX);
         tx.output[1].script_pubkey = ScriptBuf::new();
         assert!(matches!(
             parser.parse_deposit_request_spend(&request, &tx),
@@ -759,7 +770,7 @@ mod tests {
             .parse_deposit_request(&request_tx)
             .expect("valid request")
             .expect("deposit request");
-        let mut tx = bridge.make_deposit(&request_tx);
+        let mut tx = bridge.make_deposit(&request_tx, TEST_DEPOSIT_INDEX);
 
         // The final witness includes the annex and a signature that commits to it.
         bridge.sign_key_spend(&request_tx, &mut tx, Some(TEST_ANNEX));
@@ -781,7 +792,7 @@ mod tests {
             .parse_deposit_request(&request_tx)
             .expect("valid request")
             .expect("deposit request");
-        let mut tx = bridge.make_deposit(&request_tx);
+        let mut tx = bridge.make_deposit(&request_tx, TEST_DEPOSIT_INDEX);
         tx.input[0].witness.clear();
         assert!(matches!(
             parser.parse_deposit_request_spend(&request, &tx),
@@ -823,7 +834,7 @@ mod tests {
             .parse_deposit_request(&request_tx)
             .expect("valid request")
             .expect("deposit request");
-        let tx = bridge.make_deposit(&request_tx);
+        let tx = bridge.make_deposit(&request_tx, TEST_DEPOSIT_INDEX);
         let params = DepositParams::new(
             MagicBytes::new(*b"OTHR"),
             bridge.params().covenant_key(),
@@ -881,7 +892,7 @@ mod tests {
             .parse_deposit_request(&request_tx)
             .expect("valid request")
             .expect("deposit request");
-        let mut tx = bridge.make_deposit(&request_tx);
+        let mut tx = bridge.make_deposit(&request_tx, TEST_DEPOSIT_INDEX);
         // The depositor can copy the DT's outputs and header without covenant approval.
         user_wallet.sign_reclaim(&request_tx, bridge.params(), &mut tx, None);
         assert!(matches!(
@@ -926,7 +937,7 @@ mod tests {
             .parse_deposit_request(&request_tx)
             .expect("valid request")
             .expect("deposit request");
-        let mut tx = bridge.make_deposit(&request_tx);
+        let mut tx = bridge.make_deposit(&request_tx, TEST_DEPOSIT_INDEX);
         set_header(
             &mut tx,
             MagicBytes::new(*b"OTHR"),

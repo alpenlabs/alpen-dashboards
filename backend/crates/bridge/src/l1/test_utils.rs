@@ -10,7 +10,7 @@ use bitcoin::{
     transaction::Version,
     Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness, XOnlyPublicKey,
 };
-use strata_asm_proto_bridge_v1_txs::{
+use strata_asm_proto_bridge_txs::{
     deposit::DepositTxHeaderAux,
     deposit_request::{
         build_deposit_request_spend_info, create_deposit_request_locking_script, parse_drt,
@@ -65,7 +65,7 @@ impl TestBridgeOperators {
     }
 
     /// Builds a signed deposit transaction spending the supplied request.
-    pub(crate) fn make_deposit(&self, request_tx: &Transaction) -> Transaction {
+    pub(crate) fn make_deposit(&self, request_tx: &Transaction, deposit_idx: u32) -> Transaction {
         let mut tx = make_request_spend(request_tx);
         tx.output = vec![
             TxOut {
@@ -80,7 +80,7 @@ impl TestBridgeOperators {
         set_header(
             &mut tx,
             self.params.magic(),
-            DepositTxHeaderAux::new(TEST_DEPOSIT_INDEX).build_tag_data(),
+            DepositTxHeaderAux::new(deposit_idx).build_tag_data(),
         );
         self.sign_key_spend(request_tx, &mut tx, None);
         tx

@@ -4,5 +4,8 @@
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod deposits;
 pub(crate) mod esplora;
+// Only tests build observations until the Bitcoin observer records them.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod observations;
 #[cfg(test)]
 pub(crate) mod test_utils;

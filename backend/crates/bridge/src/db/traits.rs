@@ -1,13 +1,16 @@
+use bitcoin::OutPoint;
 use strata_bridge_primitives::types::DepositIdx;
+use strata_identifiers::{L1BlockCommitment, L1Height};
 
 use crate::{
     db::{
         error::DbResult,
         types::{
-            BridgeStatusDbSnapshot, DbIndexerState, DbWithdrawalEventIndex, DbWithdrawalRequest,
-            DbWithdrawalRequestRow,
+            BitcoinObserverState, BridgeStatusDbSnapshot, DbIndexerState, DbWithdrawalEventIndex,
+            DbWithdrawalRequest, DbWithdrawalRequestRow,
         },
     },
+    l1::observations::{BlockObservations, ObservedDeposit},
     types::{
         ReimbursementStatusCursor, WithdrawalInfo, WithdrawalPairing, WithdrawalPairingCursor,
         WithdrawalStatusCursor,
@@ -76,4 +79,52 @@ pub trait BridgeStatusDb: Send + Sync + 'static {
 
     /// Stores the reimbursement-status polling cursor.
     fn put_reimbursement_status_cursor(&self, cursor: ReimbursementStatusCursor) -> DbResult<()>;
+}
+
+/// Storage for observer state, deposit rows and the block observations they derive from.
+///
+/// Does not validate chain progression and assumes writes are issued sequentially.
+/// Reading deposit rows is not atomic with reading observer state; each deposit-row
+/// write stores the supplied observer state in the same transaction.
+// Only tests use this storage until the Bitcoin observer writes to it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub trait BitcoinObserverDb: Send + Sync + 'static {
+    /// Returns the stored scan metadata, tip and revision.
+    fn get_observer_state(&self) -> DbResult<Option<BitcoinObserverState>>;
+
+    /// Stores caller-supplied observer state without changing observations.
+    fn put_observer_state(&self, state: &BitcoinObserverState) -> DbResult<()>;
+
+    /// Returns a deposit row by its request outpoint.
+    fn get_deposit(&self, outpoint: OutPoint) -> DbResult<Option<ObservedDeposit>>;
+
+    /// Returns all stored deposit rows in unspecified order.
+    fn get_deposits(&self) -> DbResult<Vec<ObservedDeposit>>;
+
+    /// Returns the observations stored at a Bitcoin block height.
+    fn get_block_observations(&self, height: L1Height) -> DbResult<Option<BlockObservations>>;
+
+    /// Atomically inserts observations, applies their requests and spends, and stores state.
+    ///
+    /// Rejects an occupied height, existing request, missing spent request or existing spend.
+    /// Requests are inserted before spends. Integrity failures leave all records unchanged.
+    fn put_block_observations(
+        &self,
+        block: &BlockObservations,
+        state: &BitcoinObserverState,
+    ) -> DbResult<()>;
+
+    /// Atomically reverts `block`'s deposit-row changes, deletes its manifest and stores state.
+    ///
+    /// Clears matching spends before deleting matching requests. A missing manifest, a
+    /// manifest for another block, or mismatched rows return an error and leave all
+    /// records unchanged.
+    fn del_block_observations(
+        &self,
+        block: L1BlockCommitment,
+        state: &BitcoinObserverState,
+    ) -> DbResult<()>;
+
+    /// Deletes manifests at or below `height`, preserving deposit rows and observer state.
+    fn prune_block_observations_to_height(&self, height: L1Height) -> DbResult<()>;
 }

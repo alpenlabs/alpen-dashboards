@@ -1,16 +1,14 @@
 //! Schema and codec definitions for the bridge-status DB trees.
 
-use typed_sled::{
-    codec::{CodecError, ValueCodec},
-    schema::TreeName,
-    Schema,
-};
-
 use strata_bridge_primitives::types::DepositIdx;
+use typed_sled::{schema::TreeName, Schema};
 
-use crate::types::{
-    ReimbursementStatusCursor, WithdrawalInfo, WithdrawalPairingCursor, WithdrawalSeq,
-    WithdrawalStatusCursor,
+use crate::{
+    db::macros::impl_json_value_codec,
+    types::{
+        ReimbursementStatusCursor, WithdrawalInfo, WithdrawalPairingCursor, WithdrawalSeq,
+        WithdrawalStatusCursor,
+    },
 };
 
 /// Withdrawal status rows keyed by bridge deposit index.
@@ -74,30 +72,6 @@ impl Schema for ReimbursementStatusCursorSchema {
 }
 
 // ---- Value codecs ----
-
-macro_rules! impl_json_value_codec {
-    ($schema:ty, $value:ty) => {
-        impl ValueCodec<$schema> for $value {
-            type Decoded = Self;
-
-            fn encode_value(&self) -> Result<Vec<u8>, CodecError> {
-                serde_json::to_vec(self).map_err(|e| CodecError::SerializationFailed {
-                    schema: <$schema>::TREE_NAME.0,
-                    source: e.into(),
-                })
-            }
-
-            fn decode_value(data: sled::IVec) -> Result<Self::Decoded, CodecError> {
-                serde_json::from_slice(data.as_ref()).map_err(|e| {
-                    CodecError::DeserializationFailed {
-                        schema: <$schema>::TREE_NAME.0,
-                        source: e.into(),
-                    }
-                })
-            }
-        }
-    };
-}
 
 impl_json_value_codec!(WithdrawalInfoSchema, WithdrawalInfo);
 impl_json_value_codec!(WithdrawalPairingSchema, WithdrawalSeq);

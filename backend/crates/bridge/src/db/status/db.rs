@@ -175,11 +175,7 @@ impl BridgeStatusDb for BridgeStatusDbSled {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs,
-        path::PathBuf,
-        time::{SystemTime, UNIX_EPOCH},
-    };
+    use std::fs;
 
     use bitcoin::{hashes::Hash, Txid};
     use strata_primitives::buf::Buf32;
@@ -187,23 +183,12 @@ mod tests {
     use super::*;
     use crate::{
         db::status::mock::MockBridgeStatusDb,
+        test_utils::make_unique_db_path,
         types::{WithdrawalInfo, WithdrawalPairing, WithdrawalStatus},
     };
 
     fn make_txid(byte: u8) -> Txid {
         Txid::from_byte_array([byte; 32])
-    }
-
-    fn make_unique_db_path(test_name: &str) -> PathBuf {
-        let now_nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("current time must be >= UNIX_EPOCH")
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "bridge_status_db_{test_name}_{}_{}",
-            std::process::id(),
-            now_nanos
-        ))
     }
 
     fn make_withdrawal_info(byte: u8, status: WithdrawalStatus) -> WithdrawalInfo {
@@ -336,7 +321,7 @@ mod tests {
 
     #[test]
     fn status_rows_persist_across_reopen() {
-        let path = make_unique_db_path("reopen");
+        let path = make_unique_db_path("bridge_status_db_reopen");
         let withdrawal = make_withdrawal_info(9, WithdrawalStatus::Complete);
         let deposit_info_cursor = 42;
 
