@@ -1,30 +1,29 @@
-* @krsnapaudel # fallback
+* # fallback
 
 # Bookkeeping
-*.toml @krsnapaudel
-README.md @krsnapaudel
-.vscode/ @krsnapaudel
-.editorconfig @krsnapaudel
-**/Cargo.toml @krsnapaudel
-**/Cargo.lock @krsnapaudel
-**/justfile @krsnapaudel
-**/LICENSE* @krsnapaudel
-**/.gitignore @krsnapaudel
-**/.prettierrc @krsnapaudel
-**/.prettierignore @krsnapaudel
+*.toml
+README.md
+.vscode/
+.editorconfig
+**/Cargo.toml
+**/Cargo.lock
+**/justfile
+**/LICENSE*
+**/.gitignore
+**/.prettierrc
+**/.prettierignore
 
 # Modules
 backend/src/main.rs @purusang
-backend/src/network/* @krsnapaudel @purusang
-backend/src/bridge/* @krsnapaudel
-backend/src/utils/* @krsnapaudel @purusang
-frontend/* @krsnapaudel @purusang
+backend/src/bridge/*
+backend/src/utils/* @purusang
+frontend/* @purusang
 
 # CI/CD
-/.github/ @krsnapaudel
-.github/workflows/cd.yml @krsnapaudel @purusang @alexhui01
-.github/workflows/cd-internal.yml @krsnapaudel @purusang @alexhui01
+/.github/
+.github/workflows/cd.yml @purusang @alexhui01
+.github/workflows/cd-internal.yml @purusang @alexhui01
 
 # Docker
-*.Dockerfile @krsnapaudel @purusang
-docker-compose.yml @krsnapaudel @purusang
+*.Dockerfile @purusang
+docker-compose.yml @purusang
