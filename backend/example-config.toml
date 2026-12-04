@@ -44,14 +44,12 @@ params_path = "bridge-params.toml"
 # Bridge monitoring configuration
 [bridge]
   deposit_max_tx_confirmations  = 12
-  esplora_request_timeout_s     = 5
-  esplora_url                   = "https://esplora.staging.testnet.alpenlabs.dev"
   initial_status_wait_timeout_s = 5
   max_tx_confirmations          = 6
   status_refetch_interval_s     = 120
   withdrawal_pairing_batch_size = 1_000
 
-  # Shared request retry policy for bridge RPC and Esplora; growth is fixed at 1.5x.
+  # Request retry policy for bridge RPC; growth is fixed at 1.5x.
   [bridge.retry]
     base_delay_ms = 2_000
     max_delay_ms  = 5_000
