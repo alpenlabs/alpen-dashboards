@@ -25,22 +25,6 @@ params_path = "bridge-params.toml"
   host = "0.0.0.0"
   port = 3000
 
-# Network monitoring configuration
-[network]
-  alpen_rpc_url                 = "https://alpen.staging.testnet.alpenlabs.dev"
-  alpen_sequencer_url           = "http://localhost:56917/"
-  bundler_url                   = "https://bundler.staging.testnet.alpenlabs.dev/health"
-  initial_status_wait_timeout_s = 30
-  status_refetch_interval_s     = 10
-  strata_rpc_url                = "https://strata.staging.testnet.alpenlabs.dev"
-  strata_sequencer_url          = "http://localhost:56790/"
-
-  # Request retry policy; growth is fixed at 1.5x, matching bridge retries.
-  [network.retry]
-    base_delay_ms = 2_000
-    max_delay_ms  = 5_000
-    max_retries   = 3
-
 # Bridge monitoring configuration
 [bridge]
   esplora_request_timeout_s     = 5
