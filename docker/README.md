@@ -8,8 +8,7 @@ Runs the backend in Docker against staging-v2's Bitcoin node and bridge operator
    operators (`55936`, `56062`, `56135`) with
    `kubectl port-forward`. On Linux, add `--address 0.0.0.0` so the container can
    reach them.
-2. Copy the config template and fill in the Bitcoin RPC credentials and a reachable
-   Esplora URL:
+2. Copy the config template and fill in the Bitcoin RPC credentials:
 
    ```sh
    cp docker/config.staging-v2.example.toml docker/config.staging-v2.toml

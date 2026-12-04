@@ -193,7 +193,7 @@ mod tests {
     use status_utils::test_utils::{make_rpc_error_reply, TestRpcServer};
 
     use super::*;
-    use status_config::test_utils::{make_bridge_config, make_bridge_operator, LOCAL_ESPLORA_URL};
+    use status_config::test_utils::{make_bridge_config, make_bridge_operator};
 
     use crate::test_utils::make_retry_config;
 
@@ -210,7 +210,7 @@ mod tests {
 
     fn make_configured_rpc_manager(fixture: &TestRpcServer, max_retries: u16) -> RpcClientManager {
         let operator = make_bridge_operator("Operator", &make_operator_key(), fixture.url());
-        let config = make_bridge_config(LOCAL_ESPLORA_URL, &[operator], Some(max_retries));
+        let config = make_bridge_config(&[operator], Some(max_retries));
         RpcClientManager::new(&config)
     }
 

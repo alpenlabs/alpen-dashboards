@@ -5,20 +5,16 @@ use toml::{Table, Value};
 
 use crate::{BitcoinObserverConfig, BridgeMonitoringConfig, BridgeOperator};
 
-pub const LOCAL_ESPLORA_URL: &str = "http://localhost:3002";
-
 /// Confirmation cutoff of configs built by [`make_bridge_config`].
 pub const TEST_MAX_CONFIRMATIONS: u64 = 6;
 
 /// `Some(n)` retries n times with 1 ms delays; `None` keeps
 /// [`RequestRetryConfig`](crate::RequestRetryConfig) defaults.
 pub fn make_bridge_config(
-    esplora_url: &str,
     operators: &[BridgeOperator],
     max_retries: Option<u16>,
 ) -> BridgeMonitoringConfig {
     let mut table = Table::new();
-    table.insert("esplora_url".into(), esplora_url.into());
     table.insert(
         "max_tx_confirmations".into(),
         Value::try_from(TEST_MAX_CONFIRMATIONS).expect("serialize confirmation cutoff"),
