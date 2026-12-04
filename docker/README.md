@@ -4,8 +4,8 @@ Runs the backend in Docker against staging-v2's Bitcoin node and bridge operator
 
 ## Setup
 
-1. Port-forward the staging-v2 Bitcoin node (RPC on `38332`), the `client-v2` bridge
-   operators (`55936`, `56062`, `56135`) and the sequencers (`56917`, `56790`) with
+1. Port-forward the staging-v2 Bitcoin node (RPC on `38332`) and the `client-v2` bridge
+   operators (`55936`, `56062`, `56135`) with
    `kubectl port-forward`. On Linux, add `--address 0.0.0.0` so the container can
    reach them.
 2. Copy the config template and fill in the Bitcoin RPC credentials:

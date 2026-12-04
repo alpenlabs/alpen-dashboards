@@ -3,7 +3,6 @@
     "bin/dashboard",
     "crates/bridge",
     "crates/config",
-    "crates/network",
     "crates/utils",
   ]
   resolver = "2"
@@ -14,10 +13,9 @@
 
   [workspace.dependencies]
     # Internal
-    status-bridge  = { path = "crates/bridge" }
-    status-config  = { path = "crates/config" }
-    status-network = { path = "crates/network" }
-    status-utils   = { path = "crates/utils" }
+    status-bridge = { path = "crates/bridge" }
+    status-config = { path = "crates/config" }
+    status-utils  = { path = "crates/utils" }
 
     alpen-reth-primitives = { git = "https://github.com/alpenlabs/alpen.git", tag = "v0.3.0-rc.3" }
     # strata-bridge, ASM and strata-common match the bridge client deployed to staging-v2.
@@ -44,7 +42,7 @@
     axum = { version = "0.8" }
     bitcoin = { version = "0.32.102", features = [ "serde" ] }
     bitcoind-async-client = { version = "0.16.1", default-features = false, features = [
-      "30_2",
+      "30_2", "raw_rpc",
     ] }
     hex = { version = "0.4" }
     jsonrpsee = { version = "0.26", features = [ "http-client" ] }

@@ -15,14 +15,6 @@ params_path = "bridge-params.toml"
   host = "0.0.0.0"
   port = 3000
 
-[network]
-  alpen_rpc_url             = "https://alpen.staging.testnet.alpenlabs.dev"
-  alpen_sequencer_url       = "http://host.docker.internal:56917/"
-  bundler_url               = "https://bundler.staging.testnet.alpenlabs.dev/health"
-  status_refetch_interval_s = 10
-  strata_rpc_url            = "https://strata.staging.testnet.alpenlabs.dev"
-  strata_sequencer_url      = "http://host.docker.internal:56790/"
-
 [bridge]
   max_tx_confirmations      = 6
   status_refetch_interval_s = 120

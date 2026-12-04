@@ -4,8 +4,7 @@ use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use crate::{
-    BitcoinConfig, BitcoinObserverConfig, BridgeMonitoringConfig, NetworkMonitoringConfig,
-    WithdrawalIndexerConfig,
+    BitcoinConfig, BitcoinObserverConfig, BridgeMonitoringConfig, WithdrawalIndexerConfig,
 };
 
 /// Main configuration struct containing all application settings
@@ -25,9 +24,6 @@ pub struct Config {
 
     /// API server configuration
     server: ApiServerConfig,
-
-    /// Network monitoring configuration
-    network: NetworkMonitoringConfig,
 
     /// Bridge monitoring configuration
     bridge: BridgeMonitoringConfig,
@@ -64,10 +60,6 @@ impl Config {
 
     pub fn server(&self) -> &ApiServerConfig {
         &self.server
-    }
-
-    pub fn network(&self) -> &NetworkMonitoringConfig {
-        &self.network
     }
 
     pub fn bridge(&self) -> &BridgeMonitoringConfig {
@@ -146,20 +138,6 @@ rpc_password = "test-rpc-password"
 [server]
 host = "127.0.0.1"
 port = 8080
-
-[network]
-alpen_sequencer_url = "https://alpen-sequencer.example.com"
-alpen_rpc_url = "https://alpen-rpc.example.com"
-strata_sequencer_url = "https://strata-sequencer.example.com"
-strata_rpc_url = "https://strata-rpc.example.com"
-bundler_url = "https://bundler.example.com/health"
-status_refetch_interval_s = 5
-initial_status_wait_timeout_s = 4
-
-[network.retry]
-max_retries = 1
-base_delay_ms = 200
-max_delay_ms = 800
 
 [bridge]
 max_tx_confirmations = 12
@@ -260,28 +238,6 @@ withdrawal_denomination_sats = 100000000
         assert_eq!(config.bitcoin_observer().poll_interval_s(), 10);
         assert_eq!(config.server().host(), "127.0.0.1");
         assert_eq!(config.server().port(), 8080);
-        assert_eq!(
-            config.network().alpen_sequencer_url(),
-            "https://alpen-sequencer.example.com"
-        );
-        assert_eq!(
-            config.network().alpen_rpc_url(),
-            "https://alpen-rpc.example.com"
-        );
-        assert_eq!(
-            config.network().strata_sequencer_url(),
-            "https://strata-sequencer.example.com"
-        );
-        assert_eq!(
-            config.network().strata_rpc_url(),
-            "https://strata-rpc.example.com"
-        );
-        assert_eq!(config.network().status_refetch_interval(), 5);
-        assert_eq!(config.network().initial_status_wait_timeout_s(), 4);
-        let network_retry = config.network().retry_policy();
-        assert_eq!(network_retry.max_retries, 1);
-        assert_eq!(network_retry.base_delay_ms, 200);
-        assert_eq!(network_retry.max_delay_ms, 800);
         assert_eq!(config.bridge().max_tx_confirmations(), 12);
         assert_eq!(config.bridge().status_refetch_interval(), 60);
         assert_eq!(config.bridge().initial_status_wait_timeout_s(), 7);
@@ -342,14 +298,6 @@ rpc_password = "test-rpc-password"
 host = "127.0.0.1"
 port = 8080
 
-[network]
-alpen_sequencer_url = ""
-alpen_rpc_url = ""
-strata_sequencer_url = ""
-strata_rpc_url = ""
-bundler_url = ""
-status_refetch_interval_s = 0
-
 [bridge]
 max_tx_confirmations = 0
 status_refetch_interval_s = 0
@@ -361,7 +309,6 @@ eth_rpc_url = "https://rpc.example.com"
         )
         .expect("parse minimal config");
         assert_eq!(config.bridge().withdrawal_pairing_batch_size(), 1_000);
-        assert_eq!(config.network().initial_status_wait_timeout_s(), 5);
         assert_eq!(config.bridge().initial_status_wait_timeout_s(), 30);
         let indexer = config.withdrawal_indexer();
         assert_eq!(indexer.batch_size(), 1_000);
