@@ -9,7 +9,6 @@ use status_bridge::{
     WithdrawalIndexerDbSled,
 };
 use status_config::Config;
-use status_network::{get_network_status, network_monitoring_task, NetworkMonitoringContext};
 use strata_tasks::TaskManager;
 use tokio::{net::TcpListener, runtime, sync::watch};
 use tower_http::cors::{Any, CorsLayer};
@@ -38,7 +37,6 @@ fn main() -> Result<()> {
     let withdrawal_index_db = Arc::new(WithdrawalIndexerDbSled::open(config.datadir())?);
     let (bitcoin_observer_status_tx, bitcoin_observer_status_rx) =
         watch::channel(BitcoinObserverStatus::default());
-    let network_context = Arc::new(NetworkMonitoringContext::new(config.network().clone()));
     let bridge_context = Arc::new(BridgeMonitoringContext::new(
         config.bridge().clone(),
         config.bitcoin_observer().clone(),
@@ -52,13 +50,6 @@ fn main() -> Result<()> {
     let cors = CorsLayer::new().allow_origin(Any);
     let app = Router::new()
         .route(
-            "/api/status",
-            get({
-                let network_context = Arc::clone(&network_context);
-                move || get_network_status(Arc::clone(&network_context))
-            }),
-        )
-        .route(
             "/api/bridge_status",
             get({
                 let bridge_context = Arc::clone(&bridge_context);
@@ -71,11 +62,6 @@ fn main() -> Result<()> {
         config.server().host().parse::<std::net::IpAddr>()?,
         config.server().port(),
     ));
-
-    executor.spawn_critical_async_with_shutdown("network-monitoring", {
-        let network_context = Arc::clone(&network_context);
-        move |shutdown| async move { network_monitoring_task(network_context, shutdown).await }
-    });
 
     executor.spawn_critical_async_with_shutdown("withdrawal-indexer", {
         let withdrawal_index_db = Arc::clone(&withdrawal_index_db);

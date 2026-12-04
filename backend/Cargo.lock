@@ -4730,30 +4730,11 @@ dependencies = [
  "axum",
  "status-bridge",
  "status-config",
- "status-network",
  "strata-tasks",
  "tokio",
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "status-network"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "axum",
- "jsonrpsee",
- "reqwest 0.13.5",
- "serde",
- "serde_json",
- "status-config",
- "status-utils",
- "strata-retry",
- "strata-tasks",
- "tokio",
- "tracing",
 ]
 
 [[package]]

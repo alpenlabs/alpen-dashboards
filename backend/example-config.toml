@@ -2,7 +2,10 @@
 datadir     = "data"
 params_path = "bridge-params.toml"
 
-# Bitcoin Core RPC connection
+# Bitcoin Core RPC connection. Enable txindex=1 and allow it to sync so missing
+# transactions can be distinguished from transactions outside the observer's scan.
+# Otherwise, such lookups fail: initial readiness may stay at 503, or the last
+# published deposit snapshot may become stale until the index is available.
 [bitcoin]
   request_timeout_s = 30
   rpc_password      = "replace-with-rpc-password"
@@ -24,22 +27,6 @@ params_path = "bridge-params.toml"
 [server]
   host = "0.0.0.0"
   port = 3000
-
-# Network monitoring configuration
-[network]
-  alpen_rpc_url                 = "https://alpen.staging.testnet.alpenlabs.dev"
-  alpen_sequencer_url           = "http://localhost:56917/"
-  bundler_url                   = "https://bundler.staging.testnet.alpenlabs.dev/health"
-  initial_status_wait_timeout_s = 30
-  status_refetch_interval_s     = 10
-  strata_rpc_url                = "https://strata.staging.testnet.alpenlabs.dev"
-  strata_sequencer_url          = "http://localhost:56790/"
-
-  # Request retry policy; growth is fixed at 1.5x, matching bridge retries.
-  [network.retry]
-    base_delay_ms = 2_000
-    max_delay_ms  = 5_000
-    max_retries   = 3
 
 # Bridge monitoring configuration
 [bridge]
