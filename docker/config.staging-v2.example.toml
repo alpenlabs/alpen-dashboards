@@ -24,6 +24,8 @@ params_path = "bridge-params.toml"
   strata_sequencer_url      = "http://host.docker.internal:56790/"
 
 [bridge]
+  # Required until the Bitcoin node replaces Esplora in the next stacked PR.
+  esplora_url               = "http://host.docker.internal:3002"
   max_tx_confirmations      = 6
   status_refetch_interval_s = 120
 

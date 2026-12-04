@@ -25,6 +25,7 @@ pub use db::{
 };
 pub use deposit_status::deposit_status_monitoring_task;
 pub use l1::{
+    esplora::{EsploraClient, EsploraError},
     observer::{task::run_bitcoin_observer, BitcoinObserverStatus},
     params::BitcoinParams,
     rpc::{BitcoinRpcClient, BitcoinRpcInitError},

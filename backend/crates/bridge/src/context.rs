@@ -9,7 +9,7 @@ use tokio::time::Duration;
 use super::{
     bridge_rpc::RpcClientManager,
     db::traits::{BitcoinObserverDb, BridgeStatusDb, WithdrawalIndexerDb},
-    l1::{observer::BitcoinObserver, params::BitcoinParams},
+    l1::{esplora::EsploraClient, observer::BitcoinObserver, params::BitcoinParams},
     state::BridgeMonitoringState,
     types::BridgeStatus,
 };
@@ -22,6 +22,7 @@ pub struct BridgeMonitoringContext<B> {
     params: Arc<BitcoinParams>,
     btc_client: Arc<B>,
     bridge_rpc: RpcClientManager,
+    esplora_client: EsploraClient,
     bitcoin_observer_db: Arc<dyn BitcoinObserverDb>,
     status_db: Arc<dyn BridgeStatusDb>,
     withdrawal_index_db: Arc<dyn WithdrawalIndexerDb>,
@@ -42,6 +43,11 @@ impl<B> BridgeMonitoringContext<B> {
         withdrawal_index_db: Arc<impl WithdrawalIndexerDb>,
     ) -> anyhow::Result<Self> {
         let bridge_rpc = RpcClientManager::new(&config);
+        let esplora_client = EsploraClient::new(
+            config.esplora_url(),
+            config.esplora_request_timeout_s(),
+            config.retry_policy(),
+        );
         let snapshot = status_db
             .get_status_snapshot()
             .map_err(|e| anyhow::anyhow!("hydrate bridge status state: {e}"))?;
@@ -53,6 +59,7 @@ impl<B> BridgeMonitoringContext<B> {
             params,
             btc_client,
             bridge_rpc,
+            esplora_client,
             bitcoin_observer_db,
             status_db,
             withdrawal_index_db,
@@ -81,6 +88,10 @@ impl<B> BridgeMonitoringContext<B> {
 
     pub(crate) fn bridge_rpc(&self) -> &RpcClientManager {
         &self.bridge_rpc
+    }
+
+    pub(crate) fn esplora(&self) -> &EsploraClient {
+        &self.esplora_client
     }
 
     pub(crate) fn bitcoin_observer_db(&self) -> &dyn BitcoinObserverDb {
@@ -162,7 +173,7 @@ impl<B> BridgeMonitoringContext<B> {
 
 #[cfg(test)]
 mod tests {
-    use status_config::test_utils::make_bridge_config;
+    use status_config::test_utils::{make_bridge_config, LOCAL_ESPLORA_URL};
 
     use super::*;
     use crate::{
@@ -174,8 +185,7 @@ mod tests {
 
     fn make_context() -> BridgeMonitoringContext<MockBitcoinSource> {
         make_bridge_context(
-            make_bridge_config(&[], None),
-            Arc::new(MockBitcoinSource::default()),
+            make_bridge_config(LOCAL_ESPLORA_URL, &[], None),
             MockWithdrawalIndexerDb::default(),
             MockBridgeStatusDb::default(),
         )
