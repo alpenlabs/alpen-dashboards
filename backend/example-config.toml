@@ -2,7 +2,10 @@
 datadir     = "data"
 params_path = "bridge-params.toml"
 
-# Bitcoin Core RPC connection
+# Bitcoin Core RPC connection. Enable txindex=1 and allow it to sync so missing
+# transactions can be distinguished from transactions outside the observer's scan.
+# Otherwise, such lookups fail: initial readiness may stay at 503, or the last
+# published deposit snapshot may become stale until the index is available.
 [bitcoin]
   request_timeout_s = 30
   rpc_password      = "replace-with-rpc-password"
