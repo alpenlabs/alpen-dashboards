@@ -42,7 +42,7 @@
     axum = { version = "0.8" }
     bitcoin = { version = "0.32.102", features = [ "serde" ] }
     bitcoind-async-client = { version = "0.16.1", default-features = false, features = [
-      "30_2",
+      "30_2", "raw_rpc",
     ] }
     hex = { version = "0.4" }
     jsonrpsee = { version = "0.26", features = [ "http-client" ] }

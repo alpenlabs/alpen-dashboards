@@ -101,7 +101,7 @@ pub(crate) enum DepositStatus {
     #[serde(rename = "In progress")]
     InProgress,
 
-    Failed,
+    Reclaimable,
 
     Complete,
 }
@@ -125,7 +125,7 @@ impl From<&RpcDepositInfo> for DepositInfo {
             RpcDepositStatus::Failed { .. } => DepositInfo {
                 deposit_request_txid: rpc_info.deposit_request_txid,
                 deposit_txid: None,
-                status: DepositStatus::Failed,
+                status: DepositStatus::Reclaimable,
             },
             RpcDepositStatus::Complete { deposit_txid } => DepositInfo {
                 deposit_request_txid: rpc_info.deposit_request_txid,
@@ -394,7 +394,7 @@ mod tests {
                 RpcDepositStatus::Failed {
                     reason: "expired".to_owned(),
                 },
-                DepositStatus::Failed,
+                DepositStatus::Reclaimable,
                 None,
             ),
             (

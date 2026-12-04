@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use bitcoin::OutPoint;
 use strata_bridge_primitives::types::DepositIdx;
 use tokio::sync::RwLock;
 use tracing::warn;
@@ -9,7 +10,7 @@ use super::{
     db::{
         error::DbResult,
         traits::BridgeStatusDb,
-        types::{BridgeStatusDbSnapshot, DbWithdrawalRequestRow},
+        types::{BridgeDepositStatus, BridgeStatusDbSnapshot, DbWithdrawalRequestRow},
     },
     types::{
         BridgeStatus, DepositInfo, DepositStatus, OperatorStatus, ReimbursementInfo,
@@ -64,6 +65,74 @@ impl BridgeMonitoringState {
         }
     }
 
+    /// Persists changed bridge statuses before publishing them in memory.
+    pub(crate) async fn apply_bridge_deposit_status_updates(
+        &self,
+        status_db: &(impl BridgeStatusDb + ?Sized),
+        statuses: &[(OutPoint, BridgeDepositStatus)],
+    ) -> DbResult<()> {
+        let mut cache = self.cache.write().await;
+        let changed = statuses
+            .iter()
+            .filter(|(outpoint, status)| {
+                cache.bridge_deposit_statuses().get(outpoint) != Some(status)
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        if changed.is_empty() {
+            return Ok(());
+        }
+
+        // Serialize persistence and cache updates with retirement of the same statuses.
+        status_db.put_bridge_deposit_statuses(&changed)?;
+        cache.update_bridge_deposit_statuses(&changed);
+        Ok(())
+    }
+
+    /// Deletes retired bridge statuses that still match the values they were retired with.
+    pub(crate) async fn retire_bridge_deposit_statuses(
+        &self,
+        status_db: &(impl BridgeStatusDb + ?Sized),
+        retired: &[(OutPoint, BridgeDepositStatus)],
+    ) -> DbResult<()> {
+        let unchanged = |cache: &BridgeStatusCache| {
+            retired
+                .iter()
+                .filter(|(outpoint, status)| {
+                    cache.bridge_deposit_statuses().get(outpoint) == Some(status)
+                })
+                .map(|(outpoint, _)| *outpoint)
+                .collect::<Vec<_>>()
+        };
+        // A newer status recorded meanwhile is kept; it is reconsidered on a later pass.
+        let mut cache = self.cache.write().await;
+        let outpoints = unchanged(&cache);
+        if outpoints.is_empty() {
+            return Ok(());
+        }
+        status_db.del_bridge_deposit_statuses(&outpoints)?;
+        cache.purge_bridge_deposit_statuses(&outpoints);
+        Ok(())
+    }
+
+    pub(crate) async fn bridge_deposit_statuses(&self) -> BTreeMap<OutPoint, BridgeDepositStatus> {
+        self.cache.read().await.bridge_deposit_statuses().clone()
+    }
+
+    /// Replaces the deposit rows only if the bridge statuses used to derive them are still current.
+    pub(crate) async fn replace_deposits(
+        &self,
+        bridge_statuses: &BTreeMap<OutPoint, BridgeDepositStatus>,
+        deposits: BTreeMap<OutPoint, DepositInfo>,
+    ) -> bool {
+        let mut cache = self.cache.write().await;
+        if cache.bridge_deposit_statuses() != bridge_statuses {
+            return false;
+        }
+        cache.replace_deposits(deposits);
+        true
+    }
+
     pub(crate) async fn select_deposit_info_candidates(
         &self,
         deposit_indices: &[DepositIdx],
@@ -83,23 +152,16 @@ impl BridgeMonitoringState {
         updates: Vec<DepositInfoUpdate>,
         max_confirmations: u64,
     ) -> DbResult<()> {
-        let mut cache_updates = Vec::new();
-        let mut terminal_deposit_indices_to_purge = Vec::new();
-
-        for update in updates {
-            match update.info.status {
-                DepositStatus::InProgress => {
-                    cache_updates.push((update.deposit_idx, update.info, None));
-                }
-                DepositStatus::Failed | DepositStatus::Complete => {
-                    if has_reached_confirmation_cutoff(update.confirmations, max_confirmations) {
-                        terminal_deposit_indices_to_purge.push(update.deposit_idx);
-                    } else {
-                        cache_updates.push((update.deposit_idx, update.info, update.confirmations));
-                    }
-                }
-            }
-        }
+        let terminal_deposit_indices_to_purge = updates
+            .iter()
+            .filter(|update| {
+                matches!(
+                    update.info.status,
+                    DepositStatus::Reclaimable | DepositStatus::Complete
+                ) && has_reached_confirmation_cutoff(update.confirmations, max_confirmations)
+            })
+            .map(|update| update.deposit_idx)
+            .collect::<Vec<_>>();
 
         let current_cursor = {
             let cache = self.cache.read().await;
@@ -110,8 +172,6 @@ impl BridgeMonitoringState {
         status_db.put_deposit_info_cursor(next_cursor)?;
 
         let mut cache = self.cache.write().await;
-        cache.apply_deposit_updates(cache_updates);
-        cache.purge_deposits(terminal_deposit_indices_to_purge);
         cache.set_deposit_info_cursor(next_cursor);
         Ok(())
     }
@@ -338,15 +398,7 @@ impl BridgeMonitoringState {
 
         BridgeStatus {
             operators: cache.get_operators(),
-            deposits: cache
-                // Omit terminal rows whose confirmations reached `max_confirmations` or are unknown.
-                .filter_deposits(|_, info, confirmations| {
-                    !matches!(info.status, DepositStatus::Complete | DepositStatus::Failed)
-                        || is_below_confirmation_cutoff(confirmations, max_confirmations)
-                })
-                .into_iter()
-                .map(|(_, info)| info)
-                .collect(),
+            deposits: cache.deposits(),
             withdrawals: cache
                 // Complete withdrawals may be retained as reimbursement handoff state; omit
                 // them from this response at `max_confirmations` or when confirmations are unknown.
@@ -487,7 +539,7 @@ fn plan_withdrawal_pairings(
                     next_withdrawal_seq,
                 };
             }
-            Some(DepositStatus::Failed) => {
+            Some(DepositStatus::Reclaimable) => {
                 let Some(next_deposit_idx) = next_cursor.next_deposit_idx.checked_add(1) else {
                     break;
                 };
@@ -514,11 +566,13 @@ mod tests {
     use crate::{
         db::{
             error::DbError, status::mock::MockBridgeStatusDb, traits::BridgeStatusDb,
-            types::BridgeStatusDbSnapshot,
+            types::BridgeStatusDbSnapshot, BridgeStatusDbSled,
         },
+        l1::deposits::deposit_request_outpoint,
         test_utils::{
-            make_deposit_info, make_reimbursement_info, make_withdrawal_info,
-            make_withdrawal_request_row, BridgeStatusFixture, TEST_MAX_CONFIRMATIONS,
+            make_deposit_info, make_reimbursement_info, make_unique_db_path, make_withdrawal_info,
+            make_withdrawal_request_row, BridgeDepositStatusWriteFailure, BridgeStatusFixture,
+            FailingBridgeDepositStatusDb, TEST_MAX_CONFIRMATIONS,
         },
     };
 
@@ -528,11 +582,30 @@ mod tests {
         inner: MockBridgeStatusDb,
         fail_next_pairings: AtomicBool,
         fail_next_pairing_cursor: AtomicBool,
+        retirement_barrier: Option<(
+            std::sync::mpsc::Sender<()>,
+            std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        )>,
     }
 
     impl BridgeStatusDb for FailingPairingWriteDb {
         fn get_status_snapshot(&self) -> DbResult<BridgeStatusDbSnapshot> {
             self.inner.get_status_snapshot()
+        }
+
+        fn put_bridge_deposit_statuses(
+            &self,
+            statuses: &[(OutPoint, BridgeDepositStatus)],
+        ) -> DbResult<()> {
+            self.inner.put_bridge_deposit_statuses(statuses)
+        }
+
+        fn del_bridge_deposit_statuses(&self, outpoints: &[OutPoint]) -> DbResult<()> {
+            if let Some((started, resume)) = &self.retirement_barrier {
+                started.send(()).unwrap();
+                resume.lock().unwrap().recv().unwrap();
+            }
+            self.inner.del_bridge_deposit_statuses(outpoints)
         }
 
         fn put_withdrawal_info(
@@ -757,7 +830,7 @@ mod tests {
     fn withdrawal_pairing_planner_skips_failed_deposits() {
         // A failed deposit advances the deposit cursor without consuming a withdrawal request.
         let deposit_infos = make_deposit_infos(&[
-            (0, DepositStatus::Failed),
+            (0, DepositStatus::Reclaimable),
             (1, DepositStatus::Complete),
             (2, DepositStatus::Complete),
         ]);
@@ -810,6 +883,283 @@ mod tests {
 
         assert!(update.pairings.is_empty());
         assert_eq!(update.cursor, cursor);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_retirement_does_not_lose_newer_persisted_status() {
+        use std::time::Duration;
+        use std::{
+            future::{poll_fn, Future},
+            sync::Arc,
+            task::Poll,
+        };
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let db = Arc::new(FailingPairingWriteDb {
+            retirement_barrier: Some((started_tx, std::sync::Mutex::new(resume_rx))),
+            ..Default::default()
+        });
+        let state = Arc::new(BridgeMonitoringState::default());
+        let outpoint = deposit_request_outpoint(
+            make_deposit_info(DepositStatus::InProgress).deposit_request_txid,
+        );
+        state
+            .apply_bridge_deposit_status_updates(
+                &*db,
+                &[(outpoint, BridgeDepositStatus::InProgress)],
+            )
+            .await
+            .unwrap();
+
+        // Pause deletion after retirement selects the old value.
+        let retire = {
+            let state = Arc::clone(&state);
+            let db = Arc::clone(&db);
+            tokio::spawn(async move {
+                state
+                    .retire_bridge_deposit_statuses(
+                        &*db,
+                        &[(outpoint, BridgeDepositStatus::InProgress)],
+                    )
+                    .await
+                    .unwrap();
+            })
+        };
+        tokio::task::spawn_blocking(move || {
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        })
+        .await
+        .unwrap();
+        let update = [(outpoint, BridgeDepositStatus::Reclaimable)];
+        let mut writer = Box::pin(state.apply_bridge_deposit_status_updates(&*db, &update));
+        // Poll once while deletion is paused: without serialization it writes immediately;
+        // with serialization it waits for retirement to finish.
+        let first_poll = poll_fn(|cx| Poll::Ready(writer.as_mut().poll(cx))).await;
+        resume_tx.send(()).unwrap();
+        retire.await.unwrap();
+        match first_poll {
+            Poll::Ready(result) => result.unwrap(),
+            Poll::Pending => writer.await.unwrap(),
+        }
+        assert_eq!(
+            db.get_status_snapshot().unwrap().bridge_deposit_statuses,
+            vec![(outpoint, BridgeDepositStatus::Reclaimable)]
+        );
+        assert_eq!(
+            state.bridge_deposit_statuses().await.get(&outpoint),
+            Some(&BridgeDepositStatus::Reclaimable)
+        );
+    }
+
+    #[tokio::test]
+    async fn retiring_bridge_status_keeps_newer_status() {
+        let db = MockBridgeStatusDb::default();
+        let state = BridgeMonitoringState::default();
+        let outpoint = deposit_request_outpoint(
+            make_deposit_info(DepositStatus::InProgress).deposit_request_txid,
+        );
+        state
+            .apply_bridge_deposit_status_updates(
+                &db,
+                &[(outpoint, BridgeDepositStatus::InProgress)],
+            )
+            .await
+            .expect("save status");
+
+        // Retirement was decided from an earlier status; the newer one stays.
+        state
+            .retire_bridge_deposit_statuses(&db, &[(outpoint, BridgeDepositStatus::Reclaimable)])
+            .await
+            .expect("skip changed status");
+        assert_eq!(
+            db.get_status_snapshot()
+                .expect("snapshot")
+                .bridge_deposit_statuses,
+            vec![(outpoint, BridgeDepositStatus::InProgress)]
+        );
+
+        // The matching status is removed from storage and the cache.
+        state
+            .retire_bridge_deposit_statuses(&db, &[(outpoint, BridgeDepositStatus::InProgress)])
+            .await
+            .expect("retire status");
+        assert!(db
+            .get_status_snapshot()
+            .expect("snapshot")
+            .bridge_deposit_statuses
+            .is_empty());
+        assert!(state.bridge_deposit_statuses().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unchanged_bridge_deposit_statuses_skip_writes() {
+        let db = FailingBridgeDepositStatusDb::default();
+        let state = BridgeMonitoringState::default();
+        let outpoint = deposit_request_outpoint(
+            make_deposit_info(DepositStatus::InProgress).deposit_request_txid,
+        );
+        let initial = [(outpoint, BridgeDepositStatus::InProgress)];
+        state
+            .apply_bridge_deposit_status_updates(&db, &initial)
+            .await
+            .expect("save status");
+
+        // Repeated successful queries should not trigger another disk flush.
+        state
+            .apply_bridge_deposit_status_updates(&db, &initial)
+            .await
+            .expect("repeat status");
+        state
+            .apply_bridge_deposit_status_updates(&db, &[])
+            .await
+            .expect("no statuses");
+        assert_eq!(db.writes(), 1);
+
+        state
+            .apply_bridge_deposit_status_updates(
+                &db,
+                &[(outpoint, BridgeDepositStatus::Reclaimable)],
+            )
+            .await
+            .expect("save changed status");
+        assert_eq!(db.writes(), 2);
+        assert_eq!(
+            state
+                .cache
+                .read()
+                .await
+                .bridge_deposit_statuses()
+                .get(&outpoint),
+            Some(&BridgeDepositStatus::Reclaimable)
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_bridge_deposit_status_write_keeps_cached_status() {
+        let db = FailingBridgeDepositStatusDb::default();
+        let state = BridgeMonitoringState::default();
+        let outpoint = deposit_request_outpoint(
+            make_deposit_info(DepositStatus::InProgress).deposit_request_txid,
+        );
+        state
+            .apply_bridge_deposit_status_updates(
+                &db,
+                &[(outpoint, BridgeDepositStatus::InProgress)],
+            )
+            .await
+            .expect("save previous status");
+
+        // A failed write must leave readers seeing the last persisted status.
+        db.fail_next_write(BridgeDepositStatusWriteFailure::BeforeWrite);
+        assert!(state
+            .apply_bridge_deposit_status_updates(
+                &db,
+                &[(outpoint, BridgeDepositStatus::Reclaimable)]
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            state
+                .cache
+                .read()
+                .await
+                .bridge_deposit_statuses()
+                .get(&outpoint),
+            Some(&BridgeDepositStatus::InProgress)
+        );
+        assert_eq!(
+            db.get_status_snapshot()
+                .expect("snapshot")
+                .bridge_deposit_statuses,
+            vec![(outpoint, BridgeDepositStatus::InProgress)]
+        );
+    }
+
+    #[tokio::test]
+    async fn bridge_deposit_status_retry_handles_applied_write_error() {
+        let db = FailingBridgeDepositStatusDb::default();
+        let state = BridgeMonitoringState::default();
+        let outpoint = deposit_request_outpoint(
+            make_deposit_info(DepositStatus::Reclaimable).deposit_request_txid,
+        );
+        let statuses = [(outpoint, BridgeDepositStatus::Reclaimable)];
+
+        // Model a flush error after the transaction applied: storage may contain the new status,
+        // but the cache must wait for a successful write before publishing it.
+        db.fail_next_write(BridgeDepositStatusWriteFailure::AfterWrite);
+        assert!(state
+            .apply_bridge_deposit_status_updates(&db, &statuses)
+            .await
+            .is_err());
+        assert!(state
+            .cache
+            .read()
+            .await
+            .bridge_deposit_statuses()
+            .is_empty());
+        assert_eq!(
+            db.get_status_snapshot()
+                .expect("snapshot")
+                .bridge_deposit_statuses,
+            statuses
+        );
+
+        state
+            .apply_bridge_deposit_status_updates(&db, &statuses)
+            .await
+            .expect("retry status");
+        assert_eq!(db.writes(), 2);
+        assert_eq!(
+            state
+                .cache
+                .read()
+                .await
+                .bridge_deposit_statuses()
+                .get(&outpoint),
+            Some(&BridgeDepositStatus::Reclaimable)
+        );
+    }
+
+    #[tokio::test]
+    async fn bridge_deposit_statuses_survive_restart_after_cursor_advance() {
+        let path = make_unique_db_path("bridge_deposit_statuses_restart");
+        let info = make_deposit_info(DepositStatus::Reclaimable);
+        let outpoint = deposit_request_outpoint(info.deposit_request_txid);
+        {
+            let fixture =
+                BridgeStatusFixture::new(BridgeStatusDbSled::open(&path).expect("open DB"));
+            fixture
+                .state()
+                .apply_bridge_deposit_status_updates(
+                    fixture.status_db(),
+                    &[(outpoint, BridgeDepositStatus::Reclaimable)],
+                )
+                .await
+                .expect("save bridge failure");
+
+            // Legacy display expiry advances its cursor, but must keep the saved bridge status.
+            fixture
+                .apply_deposit_update(0, info, Some(TEST_MAX_CONFIRMATIONS))
+                .await;
+            assert!(fixture.bridge_status().await.deposits.is_empty());
+            assert_eq!(fixture.snapshot().cursors.deposit_info, 1);
+        }
+        {
+            let db = BridgeStatusDbSled::open(&path).expect("reopen DB");
+            let state =
+                BridgeMonitoringState::from_snapshot(db.get_status_snapshot().expect("snapshot"));
+            assert!(state.select_deposit_info_candidates(&[0]).await.is_empty());
+            assert_eq!(
+                state
+                    .cache
+                    .read()
+                    .await
+                    .bridge_deposit_statuses()
+                    .get(&outpoint),
+                Some(&BridgeDepositStatus::Reclaimable)
+            );
+        }
+        std::fs::remove_dir_all(path).expect("remove test DB");
     }
 
     #[tokio::test]
@@ -1126,36 +1476,25 @@ mod tests {
 
     #[tokio::test]
     async fn deposit_updates_persist_cursor_only() {
-        // Drive deposit transitions; rows stay in memory while only the cursor is persisted.
+        // Bridge polling advances only its cursor; deposit rows are derived separately.
         let fixture = BridgeStatusFixture::default();
         let in_progress = make_deposit_info(DepositStatus::InProgress);
         let complete = make_deposit_info(DepositStatus::Complete);
 
         fixture.apply_deposit_update(0, in_progress, None).await;
-
         let snapshot = fixture.snapshot();
         assert_eq!(snapshot.cursors.deposit_info, 0);
         assert!(snapshot.withdrawals.is_empty());
-        let deposits = fixture.bridge_status().await.deposits;
-        assert_eq!(deposits.len(), 1);
-        assert!(matches!(deposits[0].status, DepositStatus::InProgress));
 
-        // Terminal deposits remain included below the cutoff and disappear at it.
-        for (confirmations, included) in [
-            (TEST_MAX_CONFIRMATIONS - 1, true),
-            (TEST_MAX_CONFIRMATIONS, false),
-        ] {
+        // The cursor stays below the cutoff and passes a terminal deposit at it.
+        for (confirmations, cursor) in
+            [(TEST_MAX_CONFIRMATIONS - 1, 0), (TEST_MAX_CONFIRMATIONS, 1)]
+        {
             fixture
                 .apply_deposit_update(0, complete, Some(confirmations))
                 .await;
-            let deposits = fixture.bridge_status().await.deposits;
-            assert_eq!(deposits.len(), usize::from(included));
-            if included {
-                assert_eq!(
-                    deposits[0].deposit_request_txid,
-                    complete.deposit_request_txid
-                );
-            }
+            assert_eq!(fixture.snapshot().cursors.deposit_info, cursor);
+            assert!(fixture.bridge_status().await.deposits.is_empty());
         }
 
         let snapshot = fixture.snapshot();
@@ -1212,7 +1551,7 @@ mod tests {
     async fn withdrawal_pairings_persist_cursor_when_skipping_failed_deposits() {
         // Skip a failed deposit without consuming or persisting a withdrawal pairing.
         let fixture = BridgeStatusFixture::default();
-        let failed_deposit_infos = make_deposit_infos(&[(0, DepositStatus::Failed)]);
+        let failed_deposit_infos = make_deposit_infos(&[(0, DepositStatus::Reclaimable)]);
 
         let pairings = fixture
             .advance_withdrawal_pairings(&[0], &failed_deposit_infos, &[])

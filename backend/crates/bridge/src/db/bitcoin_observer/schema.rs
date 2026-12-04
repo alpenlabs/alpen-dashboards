@@ -1,18 +1,14 @@
 //! Schema and codecs for Bitcoin block observations and their deposit rows.
 
-use bitcoin::{
-    consensus::{deserialize, serialize},
-    OutPoint,
-};
+use bitcoin::OutPoint;
 use strata_identifiers::L1Height;
-use typed_sled::{
-    codec::{CodecError, KeyCodec},
-    schema::TreeName,
-    Schema,
-};
+use typed_sled::{schema::TreeName, Schema};
 
 use crate::{
-    db::{macros::impl_json_value_codec, types::BitcoinObserverState},
+    db::{
+        macros::{impl_json_value_codec, impl_outpoint_key_codec},
+        types::BitcoinObserverState,
+    },
     l1::observations::{BlockObservations, ObservedDeposit},
 };
 
@@ -46,17 +42,7 @@ impl Schema for BlockObservationsSchema {
     type Value = BlockObservations;
 }
 
-impl KeyCodec<DepositObservationSchema> for OutPoint {
-    fn encode_key(&self) -> Result<Vec<u8>, CodecError> {
-        Ok(serialize(self))
-    }
-    fn decode_key(bytes: &[u8]) -> Result<Self, CodecError> {
-        deserialize(bytes).map_err(|error| CodecError::DeserializationFailed {
-            schema: DepositObservationSchema::TREE_NAME.0,
-            source: error.into(),
-        })
-    }
-}
+impl_outpoint_key_codec!(DepositObservationSchema);
 
 impl_json_value_codec!(BitcoinObserverStateSchema, BitcoinObserverState);
 impl_json_value_codec!(DepositObservationSchema, ObservedDeposit);

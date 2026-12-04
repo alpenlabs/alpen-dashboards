@@ -39,7 +39,7 @@ use super::{
     observations::{BlockObservations, ObservedDeposit},
     observer::{BitcoinObserver, BitcoinObserverError, BitcoinObserverStatus},
     params::BitcoinParams,
-    rpc::{BitcoinChainInfo, BitcoinRpcError, BitcoinSource},
+    rpc::{BitcoinChainInfo, BitcoinRpcError, BitcoinSource, BitcoinTransactionSource},
 };
 use crate::db::{
     bitcoin_observer::mock::MockBitcoinObserverDb,
@@ -494,6 +494,27 @@ impl BitcoinSource for MockBitcoinSource {
     }
 }
 
+impl BitcoinTransactionSource for MockBitcoinSource {
+    async fn get_transaction_block(
+        &self,
+        txid: Txid,
+    ) -> Result<Option<L1BlockCommitment>, BitcoinRpcError> {
+        let chain = self.chain.lock().expect("test chain");
+        Ok(chain.blocks.iter().enumerate().find_map(|(height, block)| {
+            block
+                .txdata
+                .iter()
+                .any(|tx| tx.compute_txid() == txid)
+                .then(|| {
+                    L1BlockCommitment::new(
+                        L1Height::try_from(height).expect("test height"),
+                        block.block_hash().to_l1_block_id(),
+                    )
+                })
+        }))
+    }
+}
+
 /// Point at which a one-shot block write fails.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum BlockWriteFailure {
@@ -512,6 +533,7 @@ pub(crate) struct FailingBitcoinObserverDb {
 struct ObserverDbFaults {
     block_write: Option<BlockWriteFailure>,
     prune: bool,
+    deposit_deletion: bool,
     missing_state: bool,
 }
 
@@ -530,6 +552,12 @@ impl FailingBitcoinObserverDb {
         faults.prune = true;
     }
 
+    pub(crate) fn fail_deposit_deletion(&self) {
+        let mut faults = self.faults.lock().expect("DB faults");
+        assert!(!faults.deposit_deletion, "unconsumed deletion fault");
+        faults.deposit_deletion = true;
+    }
+
     /// Simulates state disappearing after initialization without modifying the shared mock.
     pub(crate) fn hide_state_once(&self) {
         self.faults.lock().expect("DB faults").missing_state = true;
@@ -537,7 +565,12 @@ impl FailingBitcoinObserverDb {
 
     pub(crate) fn assert_faults_consumed(&self) {
         let faults = self.faults.lock().expect("DB faults");
-        assert!(faults.block_write.is_none() && !faults.prune && !faults.missing_state);
+        assert!(
+            faults.block_write.is_none()
+                && !faults.prune
+                && !faults.deposit_deletion
+                && !faults.missing_state
+        );
     }
 }
 
@@ -559,6 +592,13 @@ impl BitcoinObserverDb for FailingBitcoinObserverDb {
 
     fn get_deposits(&self) -> DbResult<Vec<ObservedDeposit>> {
         self.inner.get_deposits()
+    }
+
+    fn del_deposits(&self, outpoints: &[OutPoint], state: &BitcoinObserverState) -> DbResult<()> {
+        if std::mem::take(&mut self.faults.lock().expect("DB faults").deposit_deletion) {
+            return Err(make_db_io_error());
+        }
+        self.inner.del_deposits(outpoints, state)
     }
 
     fn get_block_observations(&self, height: L1Height) -> DbResult<Option<BlockObservations>> {
@@ -602,7 +642,7 @@ pub(crate) struct BitcoinObserverFixture {
     pub(crate) bridge: TestBridgeOperators,
     pub(crate) user_wallet: TestUserWallet,
     pub(crate) bitcoin_source: MockBitcoinSource,
-    pub(crate) db: FailingBitcoinObserverDb,
+    pub(crate) db: Arc<FailingBitcoinObserverDb>,
     pub(crate) observer: BitcoinObserver<FailingBitcoinObserverDb, MockBitcoinSource>,
 }
 
@@ -614,11 +654,11 @@ impl BitcoinObserverFixture {
         config: BitcoinObserverConfig,
     ) -> Self {
         let bitcoin_source = MockBitcoinSource::default();
-        let db = FailingBitcoinObserverDb::default();
+        let db = Arc::new(FailingBitcoinObserverDb::default());
         let observer = BitcoinObserver::new(
-            db.clone(),
-            bitcoin_source.clone(),
-            params,
+            Arc::clone(&db),
+            Arc::new(bitcoin_source.clone()),
+            Arc::new(params),
             config,
             OBSERVER_MAX_TX_CONFIRMATIONS,
         );
@@ -634,9 +674,9 @@ impl BitcoinObserverFixture {
     /// Replaces the observer over the same DB and Bitcoin source, as after a process restart.
     pub(crate) fn restart(&mut self, params: BitcoinParams, config: BitcoinObserverConfig) {
         self.observer = BitcoinObserver::new(
-            self.db.clone(),
-            self.bitcoin_source.clone(),
-            params,
+            Arc::clone(&self.db),
+            Arc::new(self.bitcoin_source.clone()),
+            Arc::new(params),
             config,
             OBSERVER_MAX_TX_CONFIRMATIONS,
         );
@@ -688,6 +728,11 @@ pub(crate) fn make_bitcoin_block(
 
 fn make_db_io_error() -> DbError {
     sled::Error::Io(io::Error::other("injected observer storage failure")).into()
+}
+
+/// Bridge operators with the observer tests' recovery delay.
+pub(crate) fn make_observer_bridge() -> TestBridgeOperators {
+    TestBridgeOperators::new(TEST_MAGIC, TEST_DEPOSIT_AMOUNT, OBSERVER_RECOVERY_DELAY)
 }
 
 /// Loads observation parameters from the test operator schedule.

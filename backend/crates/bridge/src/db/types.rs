@@ -1,8 +1,9 @@
 //! Types shared by DB traits and implementations.
 
-use bitcoin::{hashes::sha256, BlockHash};
+use bitcoin::{hashes::sha256, BlockHash, OutPoint, Txid};
 use serde::{Deserialize, Serialize};
 use strata_bridge_primitives::types::DepositIdx;
+use strata_bridge_rpc::types::RpcDepositStatus;
 use strata_identifiers::L1BlockCommitment;
 use strata_primitives::buf::Buf32;
 
@@ -10,6 +11,32 @@ use crate::types::{
     ReimbursementStatusCursor, WithdrawalInfo, WithdrawalPairing, WithdrawalPairingCursor,
     WithdrawalStatusCursor,
 };
+
+/// Deposit status reported by the bridge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BridgeDepositStatus {
+    /// The bridge is processing the deposit request.
+    InProgress,
+    /// The bridge reported that the deposit failed, so the user can reclaim it.
+    Reclaimable,
+    /// The bridge reported a completed deposit.
+    Complete {
+        /// Transaction ID of the deposit reported by the bridge.
+        deposit_txid: Txid,
+    },
+}
+
+impl From<&RpcDepositStatus> for BridgeDepositStatus {
+    fn from(status: &RpcDepositStatus) -> Self {
+        match status {
+            RpcDepositStatus::InProgress => Self::InProgress,
+            RpcDepositStatus::Failed { .. } => Self::Reclaimable,
+            RpcDepositStatus::Complete { deposit_txid } => Self::Complete {
+                deposit_txid: *deposit_txid,
+            },
+        }
+    }
+}
 
 /// Assembled snapshot of bridge-status cursors.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -39,6 +66,7 @@ impl StatusCursors {
 /// Snapshot of all persisted bridge-status rows and cursors.
 #[derive(Debug, Clone)]
 pub struct BridgeStatusDbSnapshot {
+    pub(crate) bridge_deposit_statuses: Vec<(OutPoint, BridgeDepositStatus)>,
     pub(crate) withdrawals: Vec<(DepositIdx, WithdrawalInfo)>,
     pub(crate) withdrawal_pairings: Vec<WithdrawalPairing>,
     pub(crate) cursors: StatusCursors,
@@ -46,11 +74,13 @@ pub struct BridgeStatusDbSnapshot {
 
 impl BridgeStatusDbSnapshot {
     pub fn new(
+        bridge_deposit_statuses: Vec<(OutPoint, BridgeDepositStatus)>,
         withdrawals: Vec<(DepositIdx, WithdrawalInfo)>,
         withdrawal_pairings: Vec<WithdrawalPairing>,
         cursors: StatusCursors,
     ) -> Self {
         Self {
+            bridge_deposit_statuses,
             withdrawals,
             withdrawal_pairings,
             cursors,
@@ -172,8 +202,6 @@ impl DbWithdrawalRequestRow {
 
 /// Network and parsed protocol parameters bound to stored observations.
 /// Changing any of these requires an explicit rescan into a new database.
-// Only tests store observer state until the Bitcoin observer writes it.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BitcoinObserverDbMetadata {
     /// Genesis block hash identifying the Bitcoin network.
@@ -183,7 +211,6 @@ pub struct BitcoinObserverDbMetadata {
 }
 
 /// Persisted observer state; the block advances atomically with its observations.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BitcoinObserverState {
     /// Network and parameters the stored observations belong to.

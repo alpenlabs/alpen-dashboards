@@ -2,7 +2,10 @@
 datadir     = "data"
 params_path = "bridge-params.toml"
 
-# Bitcoin Core RPC connection
+# Bitcoin Core RPC connection. Enable txindex=1 and allow it to sync so missing
+# transactions can be distinguished from transactions outside the observer's scan.
+# Otherwise, such lookups fail: initial readiness may stay at 503, or the last
+# published deposit snapshot may become stale until the index is available.
 [bitcoin]
   request_timeout_s = 30
   rpc_password      = "replace-with-rpc-password"
@@ -27,6 +30,7 @@ params_path = "bridge-params.toml"
 
 # Bridge monitoring configuration
 [bridge]
+  deposit_max_tx_confirmations  = 12
   esplora_request_timeout_s     = 5
   esplora_url                   = "https://esplora.staging.testnet.alpenlabs.dev"
   initial_status_wait_timeout_s = 5
