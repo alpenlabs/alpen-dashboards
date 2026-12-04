@@ -71,26 +71,21 @@ impl BridgeMonitoringState {
         status_db: &(impl BridgeStatusDb + ?Sized),
         statuses: &[(OutPoint, BridgeDepositStatus)],
     ) -> DbResult<()> {
-        let changed = {
-            let cache = self.cache.read().await;
-            statuses
-                .iter()
-                .filter(|(outpoint, status)| {
-                    cache.bridge_deposit_statuses().get(outpoint) != Some(status)
-                })
-                .copied()
-                .collect::<Vec<_>>()
-        };
+        let mut cache = self.cache.write().await;
+        let changed = statuses
+            .iter()
+            .filter(|(outpoint, status)| {
+                cache.bridge_deposit_statuses().get(outpoint) != Some(status)
+            })
+            .copied()
+            .collect::<Vec<_>>();
         if changed.is_empty() {
             return Ok(());
         }
 
-        // Only the monitoring task records statuses; readers can use the cache during the flush.
+        // Serialize persistence and cache updates with retirement of the same statuses.
         status_db.put_bridge_deposit_statuses(&changed)?;
-        self.cache
-            .write()
-            .await
-            .update_bridge_deposit_statuses(&changed);
+        cache.update_bridge_deposit_statuses(&changed);
         Ok(())
     }
 
@@ -110,14 +105,13 @@ impl BridgeMonitoringState {
                 .collect::<Vec<_>>()
         };
         // A newer status recorded meanwhile is kept; it is reconsidered on a later pass.
-        let outpoints = unchanged(&*self.cache.read().await);
+        let mut cache = self.cache.write().await;
+        let outpoints = unchanged(&cache);
         if outpoints.is_empty() {
             return Ok(());
         }
         status_db.del_bridge_deposit_statuses(&outpoints)?;
-        let mut cache = self.cache.write().await;
-        let still_unchanged = unchanged(&cache);
-        cache.purge_bridge_deposit_statuses(&still_unchanged);
+        cache.purge_bridge_deposit_statuses(&outpoints);
         Ok(())
     }
 
@@ -588,6 +582,10 @@ mod tests {
         inner: MockBridgeStatusDb,
         fail_next_pairings: AtomicBool,
         fail_next_pairing_cursor: AtomicBool,
+        retirement_barrier: Option<(
+            std::sync::mpsc::Sender<()>,
+            std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        )>,
     }
 
     impl BridgeStatusDb for FailingPairingWriteDb {
@@ -603,6 +601,10 @@ mod tests {
         }
 
         fn del_bridge_deposit_statuses(&self, outpoints: &[OutPoint]) -> DbResult<()> {
+            if let Some((started, resume)) = &self.retirement_barrier {
+                started.send(()).unwrap();
+                resume.lock().unwrap().recv().unwrap();
+            }
             self.inner.del_bridge_deposit_statuses(outpoints)
         }
 
@@ -881,6 +883,72 @@ mod tests {
 
         assert!(update.pairings.is_empty());
         assert_eq!(update.cursor, cursor);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_retirement_does_not_lose_newer_persisted_status() {
+        use std::time::Duration;
+        use std::{
+            future::{poll_fn, Future},
+            sync::Arc,
+            task::Poll,
+        };
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let db = Arc::new(FailingPairingWriteDb {
+            retirement_barrier: Some((started_tx, std::sync::Mutex::new(resume_rx))),
+            ..Default::default()
+        });
+        let state = Arc::new(BridgeMonitoringState::default());
+        let outpoint = deposit_request_outpoint(
+            make_deposit_info(DepositStatus::InProgress).deposit_request_txid,
+        );
+        state
+            .apply_bridge_deposit_status_updates(
+                &*db,
+                &[(outpoint, BridgeDepositStatus::InProgress)],
+            )
+            .await
+            .unwrap();
+
+        // Pause deletion after retirement selects the old value.
+        let retire = {
+            let state = Arc::clone(&state);
+            let db = Arc::clone(&db);
+            tokio::spawn(async move {
+                state
+                    .retire_bridge_deposit_statuses(
+                        &*db,
+                        &[(outpoint, BridgeDepositStatus::InProgress)],
+                    )
+                    .await
+                    .unwrap();
+            })
+        };
+        tokio::task::spawn_blocking(move || {
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        })
+        .await
+        .unwrap();
+        let update = [(outpoint, BridgeDepositStatus::Reclaimable)];
+        let mut writer = Box::pin(state.apply_bridge_deposit_status_updates(&*db, &update));
+        // Poll once while deletion is paused: without serialization it writes immediately;
+        // with serialization it waits for retirement to finish.
+        let first_poll = poll_fn(|cx| Poll::Ready(writer.as_mut().poll(cx))).await;
+        resume_tx.send(()).unwrap();
+        retire.await.unwrap();
+        match first_poll {
+            Poll::Ready(result) => result.unwrap(),
+            Poll::Pending => writer.await.unwrap(),
+        }
+        assert_eq!(
+            db.get_status_snapshot().unwrap().bridge_deposit_statuses,
+            vec![(outpoint, BridgeDepositStatus::Reclaimable)]
+        );
+        assert_eq!(
+            state.bridge_deposit_statuses().await.get(&outpoint),
+            Some(&BridgeDepositStatus::Reclaimable)
+        );
     }
 
     #[tokio::test]
