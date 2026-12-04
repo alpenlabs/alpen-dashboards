@@ -1,4 +1,2 @@
 /.vscode/*
 /backend/data/
-/docker/config.staging-v2.toml
-/docker/data-staging-v2/
