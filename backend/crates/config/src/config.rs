@@ -162,6 +162,8 @@ base_delay_ms = 200
 max_delay_ms = 800
 
 [bridge]
+esplora_request_timeout_s = 9
+esplora_url = "https://esplora.example.com"
 max_tx_confirmations = 12
 status_refetch_interval_s = 60
 initial_status_wait_timeout_s = 7
@@ -282,6 +284,8 @@ withdrawal_denomination_sats = 100000000
         assert_eq!(network_retry.max_retries, 1);
         assert_eq!(network_retry.base_delay_ms, 200);
         assert_eq!(network_retry.max_delay_ms, 800);
+        assert_eq!(config.bridge().esplora_url(), "https://esplora.example.com");
+        assert_eq!(config.bridge().esplora_request_timeout_s(), 9);
         assert_eq!(config.bridge().max_tx_confirmations(), 12);
         assert_eq!(config.bridge().status_refetch_interval(), 60);
         assert_eq!(config.bridge().initial_status_wait_timeout_s(), 7);
@@ -351,6 +355,7 @@ bundler_url = ""
 status_refetch_interval_s = 0
 
 [bridge]
+esplora_url = ""
 max_tx_confirmations = 0
 status_refetch_interval_s = 0
 operators = []
@@ -360,6 +365,7 @@ eth_rpc_url = "https://rpc.example.com"
 "#,
         )
         .expect("parse minimal config");
+        assert_eq!(config.bridge().esplora_request_timeout_s(), 5);
         assert_eq!(config.bridge().withdrawal_pairing_batch_size(), 1_000);
         assert_eq!(config.network().initial_status_wait_timeout_s(), 5);
         assert_eq!(config.bridge().initial_status_wait_timeout_s(), 30);

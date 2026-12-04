@@ -4,6 +4,9 @@ use strata_retry::RetryConfig;
 
 use crate::retry::RequestRetryConfig;
 
+/// Default timeout for Esplora HTTP requests in seconds.
+const DEFAULT_ESPLORA_REQUEST_TIMEOUT_S: u64 = 5;
+
 /// Default confirmation cutoff for terminal deposit rows.
 const DEFAULT_DEPOSIT_MAX_TX_CONFIRMATIONS: u64 = 12;
 
@@ -13,6 +16,10 @@ const DEFAULT_BRIDGE_INITIAL_STATUS_WAIT_TIMEOUT_S: u64 = 30;
 /// Default limit for deposit indices considered for new pairings per cycle
 /// and indexed WRT rows fetched per withdrawal-index DB batch.
 const DEFAULT_WITHDRAWAL_PAIRING_BATCH_SIZE: usize = 1_000;
+
+fn default_esplora_request_timeout_s() -> u64 {
+    DEFAULT_ESPLORA_REQUEST_TIMEOUT_S
+}
 
 fn default_deposit_max_tx_confirmations() -> u64 {
     DEFAULT_DEPOSIT_MAX_TX_CONFIRMATIONS
@@ -29,6 +36,13 @@ fn default_withdrawal_pairing_batch_size() -> usize {
 /// Configuration for bridge monitoring services
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BridgeMonitoringConfig {
+    /// Esplora URL
+    esplora_url: String,
+
+    /// Timeout for Esplora HTTP requests in seconds.
+    #[serde(default = "default_esplora_request_timeout_s")]
+    esplora_request_timeout_s: u64,
+
     /// Confirmation cutoff for terminal withdrawal and reimbursement rows.
     /// Rows with known confirmations below the cutoff are included; reaching it
     /// permits purging and cursor progress.
@@ -51,7 +65,7 @@ pub struct BridgeMonitoringConfig {
     #[serde(default = "default_withdrawal_pairing_batch_size")]
     withdrawal_pairing_batch_size: usize,
 
-    /// Request retry policy for bridge RPC.
+    /// Request retry policy shared by bridge RPC and Esplora.
     #[serde(default)]
     retry: RequestRetryConfig,
 
@@ -63,6 +77,14 @@ impl BridgeMonitoringConfig {
     /// Builds the shared request retry policy from `[bridge.retry]` settings.
     pub fn retry_policy(&self) -> RetryConfig {
         self.retry.policy()
+    }
+
+    pub fn esplora_url(&self) -> &str {
+        &self.esplora_url
+    }
+
+    pub fn esplora_request_timeout_s(&self) -> u64 {
+        self.esplora_request_timeout_s
     }
 
     pub fn max_tx_confirmations(&self) -> u64 {
@@ -220,6 +242,7 @@ mod tests {
     fn make_config_with_retry(retry_table: &str) -> BridgeMonitoringConfig {
         toml::from_str(&format!(
             r#"
+            esplora_url = "http://localhost:3002"
             max_tx_confirmations = 6
             status_refetch_interval_s = 1
             operators = []
@@ -270,6 +293,7 @@ mod tests {
 
         let config: BridgeMonitoringConfig = toml::from_str(
             r#"
+            esplora_url = "http://localhost:3002"
             max_tx_confirmations = 6
             deposit_max_tx_confirmations = 20
             status_refetch_interval_s = 1
