@@ -3,14 +3,11 @@
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
-    },
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use bitcoin::{hashes::Hash, OutPoint, Txid};
+use bitcoin::{hashes::Hash, Txid};
 pub(crate) use status_config::test_utils::TEST_MAX_CONFIRMATIONS;
 use status_config::{
     test_utils::{make_bitcoin_observer_config, make_bridge_config, LOCAL_ESPLORA_URL},
@@ -23,23 +20,19 @@ use crate::{
     context::BridgeMonitoringContext,
     db::{
         bitcoin_observer::mock::MockBitcoinObserverDb,
-        error::{DbError, DbResult},
         status::mock::MockBridgeStatusDb,
         traits::{BridgeStatusDb, WithdrawalIndexerDb},
-        types::{BridgeDepositStatus, BridgeStatusDbSnapshot, DbWithdrawalRequestRow},
+        types::{BridgeStatusDbSnapshot, DbWithdrawalRequestRow},
         withdrawal_index::{mock::MockWithdrawalIndexerDb, test_utils::make_withdrawal_request},
     },
     l1::{
         deposits::deposit_request_outpoint,
         test_utils::{make_bitcoin_params, make_observer_bridge, MockBitcoinSource},
     },
-    state::{
-        BridgeMonitoringState, DepositInfoUpdate, ReimbursementInfoUpdate, WithdrawalInfoUpdate,
-    },
+    state::{BridgeMonitoringState, ReimbursementInfoUpdate, WithdrawalInfoUpdate},
     types::{
         BridgeStatus, ChallengeStep, DepositInfo, DepositStatus, ReimbursementInfo,
-        ReimbursementStatus, ReimbursementStatusCursor, WithdrawalInfo, WithdrawalPairing,
-        WithdrawalPairingCursor, WithdrawalSeq, WithdrawalStatus, WithdrawalStatusCursor,
+        ReimbursementStatus, WithdrawalInfo, WithdrawalPairing, WithdrawalSeq, WithdrawalStatus,
     },
     withdrawal_indexer::TASK_NAME,
 };
@@ -154,7 +147,6 @@ impl<B> BridgeStatusFixture<B> {
 
     /// Publishes deposit rows as the deposit-status task would, independently of bridge polling.
     pub(crate) async fn seed_deposits(&self, deposits: &[DepositInfo]) {
-        let bridge_statuses = self.state().bridge_deposit_statuses().await;
         let deposits = deposits
             .iter()
             .map(|deposit| {
@@ -164,32 +156,8 @@ impl<B> BridgeStatusFixture<B> {
                 )
             })
             .collect::<BTreeMap<_, _>>();
-        assert!(
-            self.state()
-                .replace_deposits(&bridge_statuses, deposits)
-                .await
-        );
+        self.state().replace_deposits(deposits).await;
         self.context.mark_initial_deposits_published();
-    }
-
-    pub(crate) async fn apply_deposit_update(
-        &self,
-        deposit_idx: DepositIdx,
-        info: DepositInfo,
-        confirmations: Option<u64>,
-    ) {
-        self.state()
-            .apply_deposit_info_updates(
-                self.status_db(),
-                vec![DepositInfoUpdate {
-                    deposit_idx,
-                    info,
-                    confirmations,
-                }],
-                self.context.config().max_tx_confirmations(),
-            )
-            .await
-            .expect("apply deposit update");
     }
 
     pub(crate) async fn apply_withdrawal_update(
@@ -265,90 +233,6 @@ impl<B> BridgeStatusFixture<B> {
         self.apply_withdrawal_update(0, info, Some(confirmations))
             .await;
         info
-    }
-}
-
-/// Point at which a bridge deposit status write reports a failure.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum BridgeDepositStatusWriteFailure {
-    BeforeWrite,
-    AfterWrite,
-}
-
-/// Status database with counted status writes and a one-shot write failure.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct FailingBridgeDepositStatusDb {
-    inner: Arc<MockBridgeStatusDb>,
-    failure: Arc<Mutex<Option<BridgeDepositStatusWriteFailure>>>,
-    writes: Arc<AtomicUsize>,
-}
-
-impl FailingBridgeDepositStatusDb {
-    pub(crate) fn fail_next_write(&self, failure: BridgeDepositStatusWriteFailure) {
-        *self.failure.lock().expect("write failure lock") = Some(failure);
-    }
-
-    pub(crate) fn writes(&self) -> usize {
-        self.writes.load(Ordering::Relaxed)
-    }
-}
-
-impl BridgeStatusDb for FailingBridgeDepositStatusDb {
-    fn get_status_snapshot(&self) -> DbResult<BridgeStatusDbSnapshot> {
-        self.inner.get_status_snapshot()
-    }
-
-    fn put_bridge_deposit_statuses(
-        &self,
-        statuses: &[(OutPoint, BridgeDepositStatus)],
-    ) -> DbResult<()> {
-        self.writes.fetch_add(1, Ordering::Relaxed);
-        let failure = self.failure.lock().expect("write failure lock").take();
-        if !matches!(failure, Some(BridgeDepositStatusWriteFailure::BeforeWrite)) {
-            self.inner.put_bridge_deposit_statuses(statuses)?;
-        }
-        if failure.is_some() {
-            return Err(DbError::from(sled::Error::Io(std::io::Error::other(
-                "injected bridge deposit status write failure",
-            ))));
-        }
-        Ok(())
-    }
-
-    fn del_bridge_deposit_statuses(&self, outpoints: &[OutPoint]) -> DbResult<()> {
-        self.inner.del_bridge_deposit_statuses(outpoints)
-    }
-
-    fn put_withdrawal_info(&self, deposit_idx: DepositIdx, info: &WithdrawalInfo) -> DbResult<()> {
-        self.inner.put_withdrawal_info(deposit_idx, info)
-    }
-
-    fn del_withdrawal_info(&self, deposit_idx: DepositIdx) -> DbResult<bool> {
-        self.inner.del_withdrawal_info(deposit_idx)
-    }
-
-    fn put_withdrawal_pairings(&self, pairings: &[WithdrawalPairing]) -> DbResult<()> {
-        self.inner.put_withdrawal_pairings(pairings)
-    }
-
-    fn del_withdrawal_pairings_range(&self, start: DepositIdx, end: DepositIdx) -> DbResult<()> {
-        self.inner.del_withdrawal_pairings_range(start, end)
-    }
-
-    fn put_deposit_info_cursor(&self, cursor: DepositIdx) -> DbResult<()> {
-        self.inner.put_deposit_info_cursor(cursor)
-    }
-
-    fn put_withdrawal_pairing_cursor(&self, cursor: WithdrawalPairingCursor) -> DbResult<()> {
-        self.inner.put_withdrawal_pairing_cursor(cursor)
-    }
-
-    fn put_withdrawal_status_cursor(&self, cursor: WithdrawalStatusCursor) -> DbResult<()> {
-        self.inner.put_withdrawal_status_cursor(cursor)
-    }
-
-    fn put_reimbursement_status_cursor(&self, cursor: ReimbursementStatusCursor) -> DbResult<()> {
-        self.inner.put_reimbursement_status_cursor(cursor)
     }
 }
 

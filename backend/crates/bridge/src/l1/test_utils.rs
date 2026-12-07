@@ -39,7 +39,7 @@ use super::{
     observations::{BlockObservations, ObservedDeposit},
     observer::{BitcoinObserver, BitcoinObserverError, BitcoinObserverStatus},
     params::BitcoinParams,
-    rpc::{BitcoinChainInfo, BitcoinRpcError, BitcoinSource, BitcoinTransactionSource},
+    rpc::{BitcoinChainInfo, BitcoinRpcError, BitcoinSource},
 };
 use crate::db::{
     bitcoin_observer::mock::MockBitcoinObserverDb,
@@ -494,27 +494,6 @@ impl BitcoinSource for MockBitcoinSource {
     }
 }
 
-impl BitcoinTransactionSource for MockBitcoinSource {
-    async fn get_transaction_block(
-        &self,
-        txid: Txid,
-    ) -> Result<Option<L1BlockCommitment>, BitcoinRpcError> {
-        let chain = self.chain.lock().expect("test chain");
-        Ok(chain.blocks.iter().enumerate().find_map(|(height, block)| {
-            block
-                .txdata
-                .iter()
-                .any(|tx| tx.compute_txid() == txid)
-                .then(|| {
-                    L1BlockCommitment::new(
-                        L1Height::try_from(height).expect("test height"),
-                        block.block_hash().to_l1_block_id(),
-                    )
-                })
-        }))
-    }
-}
-
 /// Point at which a one-shot block write fails.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum BlockWriteFailure {
@@ -588,6 +567,13 @@ impl BitcoinObserverDb for FailingBitcoinObserverDb {
 
     fn get_deposit(&self, outpoint: OutPoint) -> DbResult<Option<ObservedDeposit>> {
         self.inner.get_deposit(outpoint)
+    }
+
+    fn get_archived_spend(
+        &self,
+        outpoint: OutPoint,
+    ) -> DbResult<Option<crate::l1::observations::ObservedDepositSpend>> {
+        self.inner.get_archived_spend(outpoint)
     }
 
     fn get_deposits(&self) -> DbResult<Vec<ObservedDeposit>> {

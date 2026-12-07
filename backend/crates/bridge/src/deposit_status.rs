@@ -1,37 +1,29 @@
-//! Deposit status derived from Bitcoin observations and bridge responses.
+//! Deposit status derived from canonical Bitcoin observations.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use anyhow::anyhow;
 use bitcoin::{blockdata::constants::genesis_block, OutPoint, Txid};
-use strata_btc_types::BlockHashExt;
 use strata_identifiers::L1Height;
 use strata_retry::Backoff;
 use strata_tasks::ShutdownGuard;
 use thiserror::Error;
 use tokio::{
     sync::watch,
-    time::{interval, sleep_until, Instant},
+    time::{sleep_until, Instant},
 };
-use tracing::warn;
 
 use crate::{
     context::BridgeMonitoringContext,
     db::{
         error::DbError,
-        types::{BitcoinObserverDbMetadata, BitcoinObserverState, BridgeDepositStatus},
+        types::{BitcoinObserverDbMetadata, BitcoinObserverState},
     },
     l1::{
         deposits::DepositSpend,
         observations::ObservedDeposit,
-        observer::{initial_scan_height, BitcoinObserverError, BitcoinObserverStatus},
-        rpc::{
-            transaction_confirmations, BitcoinRpcClient, BitcoinRpcError, BitcoinTransactionSource,
-        },
+        observer::{BitcoinObserverError, BitcoinObserverStatus},
+        rpc::BitcoinRpcClient,
     },
     types::{DepositInfo, DepositStatus},
 };
@@ -59,16 +51,13 @@ enum DepositStatusError {
     FirstSyncHeight(#[from] BitcoinObserverError),
 
     #[error(transparent)]
-    Rpc(#[from] BitcoinRpcError),
-
-    #[error(transparent)]
     Db(#[from] DbError),
 }
 
 impl DepositStatusError {
     /// Whether a later attempt may succeed.
     fn is_retryable(&self) -> bool {
-        matches!(self, Self::NotReady | Self::SnapshotChanged | Self::Rpc(_))
+        matches!(self, Self::NotReady | Self::SnapshotChanged)
     }
 }
 
@@ -96,14 +85,10 @@ pub async fn deposit_status_monitoring_task(
 }
 
 async fn run_deposit_status_task(
-    context: &BridgeMonitoringContext<impl BitcoinTransactionSource>,
+    context: &BridgeMonitoringContext<impl Send + Sync>,
     mut bitcoin_observer_status_rx: watch::Receiver<BitcoinObserverStatus>,
     shutdown: ShutdownGuard,
 ) -> anyhow::Result<()> {
-    let mut refresh = interval(Duration::from_secs(
-        context.config().status_refetch_interval(),
-    ));
-    refresh.tick().await;
     let backoff = context.config().retry_policy().backoff();
     let mut delay_ms = backoff.base_delay_ms();
 
@@ -119,9 +104,6 @@ async fn run_deposit_status_task(
                         None
                     }
                     Err(error) if error.is_retryable() => {
-                        if let DepositStatusError::Rpc(error) = &error {
-                            warn!(%error, "deposit status lookup failed; will retry");
-                        }
                         let deadline = Instant::now() + Duration::from_millis(delay_ms);
                         delay_ms = backoff.next_delay_ms(delay_ms);
                         Some(deadline)
@@ -138,7 +120,6 @@ async fn run_deposit_status_task(
             changed = bitcoin_observer_status_rx.changed() => {
                 changed.map_err(|_| anyhow!("Bitcoin observer status channel closed"))?;
             }
-            _ = refresh.tick() => {}
             _ = sleep_until(retry_at.unwrap_or_else(Instant::now)), if retry_at.is_some() => {}
         }
     }
@@ -146,97 +127,34 @@ async fn run_deposit_status_task(
 
 /// Derives deposit statuses at the observer's caught-up tip and publishes them if still current.
 async fn publish_deposits(
-    context: &BridgeMonitoringContext<impl BitcoinTransactionSource>,
+    context: &BridgeMonitoringContext<impl Send + Sync>,
     bitcoin_observer_status_rx: &mut watch::Receiver<BitcoinObserverStatus>,
 ) -> Result<(), DepositStatusError> {
+    let generation = context
+        .deposit_generation()
+        .ok_or(DepositStatusError::SnapshotChanged)?;
     let bitcoin_observer_status = bitcoin_observer_status_rx.borrow_and_update().clone();
-    let snapshot = read_observer_snapshot(context, &bitcoin_observer_status)?;
-    let bridge_statuses = context.state().bridge_deposit_statuses().await;
-    let mut deposits = observed_deposit_infos(context, &snapshot, &bridge_statuses)?;
-    let observed = snapshot
-        .deposits
-        .iter()
-        .map(ObservedDeposit::outpoint)
-        .collect::<BTreeSet<_>>();
-    let tip = snapshot
-        .state
-        .last_processed_block
-        .ok_or(DepositStatusError::NotReady)?;
-    let btc_client = context.btc_client();
-    let first_tracked = initial_scan_height(
-        context.params(),
-        context.bitcoin_observer_config().reorg_safe_depth(),
-        context.config().deposit_max_tx_confirmations(),
-        tip.height,
-    )?;
-    let mut used_fallback = false;
-    let mut retired = Vec::new();
-
-    // Skip requests the observer tracks; its evidence wins even when it hides the deposit.
-    for (outpoint, bridge_status) in &bridge_statuses {
-        if observed.contains(outpoint) {
-            continue;
+    let (snapshot, deposits) = match (|| {
+        let snapshot = read_observer_snapshot(context, &bitcoin_observer_status)?;
+        let deposits = observed_deposit_infos(context, &snapshot)?;
+        validate_observer_snapshot(context, &snapshot, &bitcoin_observer_status_rx.borrow())?;
+        Ok::<_, DepositStatusError>((snapshot, deposits))
+    })() {
+        Ok(value) => value,
+        Err(error) => {
+            context.invalidate_deposits();
+            return Err(error);
         }
-        used_fallback = true;
-        let request_confirmations =
-            transaction_confirmations(btc_client, outpoint.txid, tip).await?;
-        if request_confirmations == 0 {
-            continue;
-        }
-        let spend = match bridge_status {
-            BridgeDepositStatus::Complete { deposit_txid } => {
-                let confirmations =
-                    transaction_confirmations(btc_client, *deposit_txid, tip).await?;
-                (confirmations > 0).then_some(DepositSpendEvidence::Deposit {
-                    txid: *deposit_txid,
-                    confirmations,
-                })
-            }
-            _ => None,
-        };
-        match deposit_info(
-            context,
-            outpoint.txid,
-            request_confirmations,
-            spend,
-            Some(bridge_status),
-        ) {
-            Some(info) => {
-                deposits.insert(*outpoint, info);
-            }
-            // A hidden status for a request the observer no longer tracks is retired.
-            None if request_height(tip.height, request_confirmations) < first_tracked => {
-                retired.push((*outpoint, *bridge_status));
-            }
-            None => {}
-        }
-    }
-    // All fallback confirmations refer to this observer tip, even if Core has advanced.
-    if used_fallback
-        && btc_client
-            .get_block_hash(tip.height)
-            .await?
-            .to_l1_block_id()
-            != tip.blkid
+    };
+    context.state().replace_deposits(deposits).await;
+    if let Err(error) =
+        validate_observer_snapshot(context, &snapshot, &bitcoin_observer_status_rx.borrow())
     {
+        context.invalidate_deposits();
+        return Err(error);
+    }
+    if !context.mark_deposits_published(generation) {
         return Err(DepositStatusError::SnapshotChanged);
-    }
-    validate_observer_snapshot(context, &snapshot, &bitcoin_observer_status_rx.borrow())?;
-    if !context
-        .state()
-        .replace_deposits(&bridge_statuses, deposits)
-        .await
-    {
-        return Err(DepositStatusError::SnapshotChanged);
-    }
-    context.mark_initial_deposits_published();
-
-    if let Err(error) = context
-        .state()
-        .retire_bridge_deposit_statuses(context.status_db(), &retired)
-        .await
-    {
-        warn!(%error, "failed to retire bridge deposit statuses; will retry next pass");
     }
     Ok(())
 }
@@ -291,7 +209,6 @@ fn validate_observer_snapshot<B>(
 fn observed_deposit_infos<B>(
     context: &BridgeMonitoringContext<B>,
     snapshot: &DepositSnapshot,
-    bridge_statuses: &BTreeMap<OutPoint, BridgeDepositStatus>,
 ) -> Result<BTreeMap<OutPoint, DepositInfo>, DepositStatusError> {
     let tip = snapshot
         .state
@@ -323,13 +240,7 @@ fn observed_deposit_infos<B>(
                 }
             })
             .transpose()?;
-        if let Some(info) = deposit_info(
-            context,
-            outpoint.txid,
-            request_confirmations,
-            spend,
-            bridge_statuses.get(&outpoint),
-        ) {
+        if let Some(info) = deposit_info(context, outpoint.txid, request_confirmations, spend) {
             deposits.insert(outpoint, info);
         }
     }
@@ -343,7 +254,6 @@ fn deposit_info<B>(
     request_txid: Txid,
     request_confirmations: u64,
     spend: Option<DepositSpendEvidence>,
-    bridge_status: Option<&BridgeDepositStatus>,
 ) -> Option<DepositInfo> {
     if request_confirmations == 0 {
         return None;
@@ -370,31 +280,19 @@ fn deposit_info<B>(
             info.status = DepositStatus::Complete;
             (confirmations, depth)
         }
-        None => match bridge_status {
-            Some(BridgeDepositStatus::Reclaimable) => {
-                info.status = DepositStatus::Reclaimable;
-                (request_confirmations, depth)
+        None => {
+            let recovery_delay = u64::from(context.params().recovery_delay());
+            if request_confirmations < recovery_delay {
+                return Some(info);
             }
-            Some(BridgeDepositStatus::Complete { .. }) => return Some(info),
-            Some(BridgeDepositStatus::InProgress) | None => {
-                let recovery_delay = u64::from(context.params().recovery_delay());
-                if request_confirmations < recovery_delay {
-                    return Some(info);
-                }
-                info.status = DepositStatus::Reclaimable;
-                (request_confirmations, recovery_delay)
-            }
-        },
+            info.status = DepositStatus::Reclaimable;
+            (request_confirmations, recovery_delay)
+        }
     };
     // Subtract rather than add, so a large retention setting cannot overflow.
     let visible = confirmations < terminal_at
         || confirmations - terminal_at < context.config().deposit_max_tx_confirmations();
     visible.then_some(info)
-}
-
-/// Inclusion height of a transaction with nonzero `confirmations` at `tip`.
-fn request_height(tip: L1Height, confirmations: u64) -> L1Height {
-    L1Height::try_from(confirmations.saturating_sub(1)).map_or(0, |depth| tip.saturating_sub(depth))
 }
 
 /// Confirmations of a transaction included at `height`, counted against the observer tip.

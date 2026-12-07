@@ -12,7 +12,10 @@ use typed_sled::{
 
 use super::{
     deposit_rows::{affected_outpoints, apply_block_observations, revert_block_observations},
-    schema::{BitcoinObserverStateSchema, BlockObservationsSchema, DepositObservationSchema},
+    schema::{
+        ArchivedDepositSpendSchema, BitcoinObserverStateSchema, BlockObservationsSchema,
+        DepositObservationSchema,
+    },
 };
 use crate::{
     db::{
@@ -20,7 +23,7 @@ use crate::{
         traits::BitcoinObserverDb,
         types::BitcoinObserverState,
     },
-    l1::observations::{BlockObservations, ObservedDeposit},
+    l1::observations::{BlockObservations, ObservedDeposit, ObservedDepositSpend},
 };
 
 const OBSERVER_STATE_KEY: u8 = 0;
@@ -32,6 +35,7 @@ pub struct BitcoinObserverDbSled {
     _db: SledDb,
     observer_state: SledTree<BitcoinObserverStateSchema>,
     deposits: SledTree<DepositObservationSchema>,
+    archived_spends: SledTree<ArchivedDepositSpendSchema>,
     observations: SledTree<BlockObservationsSchema>,
 }
 
@@ -64,6 +68,7 @@ impl BitcoinObserverDbSled {
         Ok(Self {
             observer_state: db.get_tree::<BitcoinObserverStateSchema>()?,
             deposits: db.get_tree::<DepositObservationSchema>()?,
+            archived_spends: db.get_tree::<ArchivedDepositSpendSchema>()?,
             observations: db.get_tree::<BlockObservationsSchema>()?,
             _db: db,
         })
@@ -96,6 +101,10 @@ impl BitcoinObserverDb for BitcoinObserverDbSled {
         Ok(self.deposits.get(&outpoint)?)
     }
 
+    fn get_archived_spend(&self, outpoint: OutPoint) -> DbResult<Option<ObservedDepositSpend>> {
+        Ok(self.archived_spends.get(&outpoint)?)
+    }
+
     fn get_deposits(&self) -> DbResult<Vec<ObservedDeposit>> {
         self.deposits
             .iter()
@@ -104,19 +113,24 @@ impl BitcoinObserverDb for BitcoinObserverDbSled {
     }
 
     fn del_deposits(&self, outpoints: &[OutPoint], state: &BitcoinObserverState) -> DbResult<()> {
-        map_tx_result((&self.observer_state, &self.deposits).transaction(
-            |(observer_state, deposits)| {
-                for outpoint in outpoints {
-                    if deposits.take(outpoint)?.is_none() {
-                        return abort_tx(BitcoinObserverConsistencyError::MissingRequest(
-                            *outpoint,
-                        ));
+        map_tx_result(
+            (&self.observer_state, &self.deposits, &self.archived_spends).transaction(
+                |(observer_state, deposits, archived_spends)| {
+                    for outpoint in outpoints {
+                        let Some(row) = deposits.take(outpoint)? else {
+                            return abort_tx(BitcoinObserverConsistencyError::MissingRequest(
+                                *outpoint,
+                            ));
+                        };
+                        if let Some(spend) = row.spend {
+                            archived_spends.insert(outpoint, &spend)?;
+                        }
                     }
-                }
-                observer_state.insert(&OBSERVER_STATE_KEY, state)?;
-                Ok(())
-            },
-        ))
+                    observer_state.insert(&OBSERVER_STATE_KEY, state)?;
+                    Ok(())
+                },
+            ),
+        )
     }
 
     fn get_block_observations(&self, height: L1Height) -> DbResult<Option<BlockObservations>> {
@@ -489,6 +503,35 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(path).expect("remove temporary DB");
+    }
+
+    #[test]
+    fn archived_spend_survives_reopen() {
+        let path = make_unique_db_path("bitcoin_observer_archive_reopen");
+        let mut block = make_block_observations(1, &[0]);
+        block.spends.push(make_deposit_spend(
+            &block.requests[0],
+            2,
+            TEST_DEPOSIT_INDEX,
+        ));
+        let outpoint = block.requests[0].outpoint();
+        let archived = {
+            let (sled_db, db) = open_at(&path);
+            initialize_observer_state(&db);
+            db.put_block_observations(&block, &make_state(Some(block.block), 1))
+                .unwrap();
+            let spend = db.get_deposit(outpoint).unwrap().unwrap().spend.unwrap();
+            db.del_deposits(&[outpoint], &make_state(Some(block.block), 2))
+                .unwrap();
+            sled_db.flush().unwrap();
+            spend
+        };
+        {
+            let (_sled_db, db) = open_at(&path);
+            assert_eq!(db.get_deposit(outpoint).unwrap(), None);
+            assert_eq!(db.get_archived_spend(outpoint).unwrap(), Some(archived));
+        }
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

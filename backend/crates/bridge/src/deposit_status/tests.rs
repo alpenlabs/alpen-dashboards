@@ -1,21 +1,17 @@
 //! Deposit visibility, snapshot consistency and monitoring tests.
 
 use std::{
-    collections::BTreeMap,
     fs,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
-use bitcoin::{hashes::Hash, Block, BlockHash, OutPoint, Transaction, Txid};
-use bitcoind_async_client::error::ClientError;
+use bitcoin::{hashes::Hash, OutPoint, Transaction, Txid};
 use status_config::{
     test_utils::{make_bitcoin_observer_config, make_bridge_config, LOCAL_ESPLORA_URL},
     BridgeMonitoringConfig,
 };
+use strata_bridge_rpc::types::{RpcDepositInfo, RpcDepositStatus};
 use strata_identifiers::{L1BlockCommitment, L1Height};
 use strata_tasks::TaskManager;
 use tokio::{
@@ -34,16 +30,15 @@ use crate::{
         error::DbResult,
         status::mock::MockBridgeStatusDb,
         traits::{BitcoinObserverDb, BridgeStatusDb},
-        types::{BitcoinObserverState, BridgeDepositStatus},
+        types::BitcoinObserverState,
         withdrawal_index::mock::MockWithdrawalIndexerDb,
         BitcoinObserverDbSled,
     },
     l1::{
-        deposits::deposit_request_outpoint,
         observations::{BlockObservations, ObservedDeposit},
         observer::{BitcoinObserver, BitcoinObserverStatus},
         params::BitcoinParams,
-        rpc::{BitcoinChainInfo, BitcoinRpcError, BitcoinSource, BitcoinTransactionSource},
+        rpc::BitcoinSource,
         test_utils::{
             make_bitcoin_params, make_observer_bridge, BitcoinObserverFixture,
             FailingBitcoinObserverDb, MockBitcoinSource, TestUserWallet,
@@ -51,8 +46,8 @@ use crate::{
             TEST_WALLET_SEED,
         },
     },
-    test_utils::{make_unique_db_path, BridgeStatusFixture},
-    types::{DepositInfo, DepositStatus},
+    test_utils::{make_unique_db_path, make_withdrawal_request_row, BridgeStatusFixture},
+    types::{DepositInfo, DepositStatus, WithdrawalPairingCursor},
 };
 
 const REORG_SAFE_DEPTH: u32 = 6;
@@ -60,12 +55,246 @@ const RETENTION: u64 = 6;
 /// Blocks after a request that place it well before the observer's first sync.
 const UNSCANNED_HISTORY: u32 = 100;
 
+#[tokio::test]
+async fn request_does_not_become_reclaimable_before_recovery_timelock() {
+    let mut fixture = DepositStatusFixture::new();
+    let request = fixture.request(0);
+    fixture
+        .bitcoin_observer
+        .bitcoin_source
+        .append(vec![request.clone()]);
+    fixture.observe().await;
+    fixture.publish_deposits().await.unwrap();
+    assert_status(&fixture.rows().await[0], DepositStatus::InProgress);
+}
+
+#[tokio::test]
+async fn fresh_observer_finds_late_deposit_without_bridge_response() {
+    let mut fixture = DepositStatusFixture::new();
+    let request = fixture.request(0);
+    let deposit = fixture
+        .bitcoin_observer
+        .bridge
+        .make_deposit(&request, TEST_DEPOSIT_INDEX);
+    fixture
+        .bitcoin_observer
+        .bitcoin_source
+        .append(vec![request.clone()]);
+    fixture
+        .bitcoin_observer
+        .bitcoin_source
+        .append_empty(UNSCANNED_HISTORY);
+    fixture
+        .bitcoin_observer
+        .bitcoin_source
+        .append(vec![deposit.clone()]);
+    fixture.observe().await;
+    fixture.publish_deposits().await.unwrap();
+    let rows = fixture.rows().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].deposit_txid, Some(deposit.compute_txid()));
+    assert_status(&rows[0], DepositStatus::InProgress);
+}
+
+#[tokio::test]
+async fn failed_bridge_answer_does_not_skip_a_late_canonical_dt() {
+    let mut fixture = DepositStatusFixture::new();
+    let request = fixture.request(0);
+    fixture
+        .bitcoin_observer
+        .bitcoin_source
+        .append(vec![request.clone()]);
+    fixture.observe().await;
+    let response = RpcDepositInfo {
+        deposit_idx: TEST_DEPOSIT_INDEX,
+        deposit_request_txid: request.compute_txid(),
+        status: RpcDepositStatus::Failed {
+            reason: "temporary failure".into(),
+        },
+    };
+    assert_status(
+        &fixture.pairing_info(&response).await,
+        DepositStatus::InProgress,
+    );
+    let deposit = fixture
+        .bitcoin_observer
+        .bridge
+        .make_deposit(&request, TEST_DEPOSIT_INDEX);
+    fixture
+        .bitcoin_observer
+        .bitcoin_source
+        .append(vec![deposit.clone()]);
+    fixture.observe().await;
+    assert_status(
+        &fixture.pairing_info(&response).await,
+        DepositStatus::InProgress,
+    );
+    fixture
+        .bitcoin_observer
+        .bitcoin_source
+        .append_empty(REORG_SAFE_DEPTH - 1);
+    fixture.observe().await;
+    assert_status(
+        &fixture.pairing_info(&response).await,
+        DepositStatus::InProgress,
+    );
+    fixture.bitcoin_observer.bitcoin_source.append_empty(1);
+    fixture.observe().await;
+    let info = fixture.pairing_info(&response).await;
+    assert_status(&info, DepositStatus::Complete);
+    assert_eq!(info.deposit_txid, Some(deposit.compute_txid()));
+    // Evidence remains available after the display row is retired.
+    fixture
+        .bitcoin_observer
+        .bitcoin_source
+        .append_empty(OBSERVER_MAX_TX_CONFIRMATIONS as u32);
+    fixture.observe().await;
+    assert!(fixture.bitcoin_observer.observed_all().is_empty());
+    assert_status(
+        &fixture.pairing_info(&response).await,
+        DepositStatus::Complete,
+    );
+}
+
+#[tokio::test]
+async fn failed_bridge_answer_only_skips_after_finalized_reclaim() {
+    let mut fixture = DepositStatusFixture::new();
+    let request = fixture.request(0);
+    fixture
+        .bitcoin_observer
+        .bitcoin_source
+        .append(vec![request.clone()]);
+    fixture
+        .bitcoin_observer
+        .bitcoin_source
+        .append_empty(u32::from(OBSERVER_RECOVERY_DELAY) - 1);
+    fixture.observe().await;
+    let response = RpcDepositInfo {
+        deposit_idx: TEST_DEPOSIT_INDEX,
+        deposit_request_txid: request.compute_txid(),
+        status: RpcDepositStatus::Failed {
+            reason: "failed".into(),
+        },
+    };
+    assert_status(
+        &fixture.pairing_info(&response).await,
+        DepositStatus::InProgress,
+    );
+    let reclaim = fixture.bitcoin_observer.user_wallet.make_reclaim(
+        &request,
+        fixture.bitcoin_observer.bridge.params(),
+        None,
+    );
+    fixture
+        .bitcoin_observer
+        .bitcoin_source
+        .append(vec![reclaim]);
+    fixture.observe().await;
+    assert_status(
+        &fixture.pairing_info(&response).await,
+        DepositStatus::InProgress,
+    );
+    fixture
+        .bitcoin_observer
+        .bitcoin_source
+        .append_empty(REORG_SAFE_DEPTH - 1);
+    fixture.observe().await;
+    assert_status(
+        &fixture.pairing_info(&response).await,
+        DepositStatus::InProgress,
+    );
+    fixture.bitcoin_observer.bitcoin_source.append_empty(1);
+    fixture.observe().await;
+    assert_status(
+        &fixture.pairing_info(&response).await,
+        DepositStatus::Reclaimable,
+    );
+    // A reorg before the observer catches up must make the decision inconclusive.
+    fixture
+        .bitcoin_observer
+        .bitcoin_source
+        .truncate(u32::from(OBSERVER_RECOVERY_DELAY));
+    fixture
+        .bitcoin_observer
+        .bitcoin_source
+        .append_empty(REORG_SAFE_DEPTH);
+    assert_status(
+        &fixture.pairing_info(&response).await,
+        DepositStatus::InProgress,
+    );
+}
+
+#[tokio::test]
+async fn pairing_cursor_waits_through_supported_reorg() {
+    let mut fixture = DepositStatusFixture::new();
+    let request = fixture.request(0);
+    fixture
+        .bitcoin_observer
+        .bitcoin_source
+        .append(vec![request.clone()]);
+    let request_height = 1;
+    let deposit = fixture.bitcoin_observer.bridge.make_deposit(&request, 0);
+    fixture
+        .bitcoin_observer
+        .bitcoin_source
+        .append(vec![deposit]);
+    fixture
+        .bitcoin_observer
+        .bitcoin_source
+        .append_empty(REORG_SAFE_DEPTH - 1);
+    fixture.observe().await;
+    let response = RpcDepositInfo {
+        deposit_idx: 0,
+        deposit_request_txid: request.compute_txid(),
+        status: RpcDepositStatus::Failed {
+            reason: "temporary".into(),
+        },
+    };
+    let info = fixture.pairing_info(&response).await;
+    let requests = [make_withdrawal_request_row(0, 1)];
+    assert!(fixture
+        .bridge_monitoring
+        .advance_withdrawal_pairings(&[0], &[(0, info)], &requests)
+        .await
+        .is_empty());
+    assert_eq!(
+        fixture
+            .bridge_monitoring
+            .state()
+            .withdrawal_pairing_cursor()
+            .await,
+        WithdrawalPairingCursor::default()
+    );
+    fixture
+        .bitcoin_observer
+        .bitcoin_source
+        .truncate(request_height);
+    fixture
+        .bitcoin_observer
+        .bitcoin_source
+        .append_empty(REORG_SAFE_DEPTH);
+    fixture.observe().await;
+    let info = fixture.pairing_info(&response).await;
+    assert!(fixture
+        .bridge_monitoring
+        .advance_withdrawal_pairings(&[0], &[(0, info)], &requests)
+        .await
+        .is_empty());
+    assert_eq!(
+        fixture
+            .bridge_monitoring
+            .state()
+            .withdrawal_pairing_cursor()
+            .await,
+        WithdrawalPairingCursor::default()
+    );
+}
+
 /// Bitcoin observer over a mock chain and a monitoring context reading the same storage and chain.
 struct DepositStatusFixture {
     bitcoin_observer: BitcoinObserverFixture,
-    btc_client: Arc<FailingTransactionSource>,
     bitcoin_observer_db: Arc<ReplayingBitcoinObserverDb>,
-    bridge_monitoring: BridgeStatusFixture<FailingTransactionSource>,
+    bridge_monitoring: BridgeStatusFixture<MockBitcoinSource>,
     bitcoin_observer_status_tx: watch::Sender<BitcoinObserverStatus>,
     bitcoin_observer_status_rx: watch::Receiver<BitcoinObserverStatus>,
 }
@@ -84,10 +313,7 @@ impl DepositStatusFixture {
             params,
             make_bitcoin_observer_config(),
         );
-        let btc_client = Arc::new(FailingTransactionSource {
-            inner: bitcoin_observer.bitcoin_source.clone(),
-            fail_next_lookup: AtomicBool::new(false),
-        });
+        let btc_client = Arc::new(bitcoin_observer.bitcoin_source.clone());
         let bitcoin_observer_db = Arc::new(ReplayingBitcoinObserverDb {
             inner: Arc::clone(&bitcoin_observer.db),
             state_during_read: Mutex::new(None),
@@ -103,24 +329,11 @@ impl DepositStatusFixture {
             watch::channel(BitcoinObserverStatus::default());
         Self {
             bitcoin_observer,
-            btc_client,
             bitcoin_observer_db,
             bridge_monitoring,
             bitcoin_observer_status_tx,
             bitcoin_observer_status_rx,
         }
-    }
-
-    /// Rebuilds monitoring from its persisted bridge statuses, as after a backend restart.
-    fn restart_bridge_monitoring(&mut self) {
-        let status_db = MockBridgeStatusDb::from_snapshot(self.bridge_monitoring.snapshot());
-        self.bridge_monitoring = BridgeStatusFixture::from_context(make_context(
-            self.bridge_monitoring.context().config().clone(),
-            make_bitcoin_params(&[(&self.bitcoin_observer.bridge, 1)]),
-            Arc::clone(&self.btc_client),
-            Arc::clone(&self.bitcoin_observer_db),
-            status_db,
-        ));
     }
 
     /// Extends the chain with empty blocks until it reaches `tip`, then observes it.
@@ -208,47 +421,26 @@ impl DepositStatusFixture {
         &self,
         request_confirmations: u64,
         spend: Option<DepositSpendEvidence>,
-        bridge_status: Option<&BridgeDepositStatus>,
     ) -> Option<DepositInfo> {
         deposit_info(
             self.bridge_monitoring.context(),
             Txid::all_zeros(),
             request_confirmations,
             spend,
-            bridge_status,
         )
+    }
+
+    async fn pairing_info(&self, response: &RpcDepositInfo) -> DepositInfo {
+        crate::status::pairing_deposit_infos(
+            self.bridge_monitoring.context(),
+            std::slice::from_ref(response),
+        )
+        .await[0]
+            .1
     }
 
     async fn rows(&self) -> Vec<DepositInfo> {
         self.bridge_monitoring.bridge_status().await.deposits
-    }
-
-    async fn record_bridge_status(&self, request: &Transaction, status: BridgeDepositStatus) {
-        self.bridge_monitoring
-            .state()
-            .apply_bridge_deposit_status_updates(
-                self.bridge_monitoring.status_db(),
-                &[(deposit_request_outpoint(request.compute_txid()), status)],
-            )
-            .await
-            .expect("record bridge status");
-    }
-
-    /// Request outpoints with a saved bridge status, after checking storage and cache agree.
-    async fn saved_bridge_statuses(&self) -> Vec<OutPoint> {
-        let stored = self
-            .bridge_monitoring
-            .snapshot()
-            .bridge_deposit_statuses
-            .into_iter()
-            .collect::<BTreeMap<_, _>>();
-        let cached = self
-            .bridge_monitoring
-            .state()
-            .bridge_deposit_statuses()
-            .await;
-        assert_eq!(stored, cached);
-        cached.into_keys().collect()
     }
 }
 
@@ -289,38 +481,6 @@ impl Drop for RunningTask {
     }
 }
 
-/// Mock chain whose next transaction lookup fails once when `fail_next_lookup` is set.
-struct FailingTransactionSource {
-    inner: MockBitcoinSource,
-    fail_next_lookup: AtomicBool,
-}
-
-impl BitcoinSource for FailingTransactionSource {
-    async fn get_chain_info(&self) -> Result<BitcoinChainInfo, BitcoinRpcError> {
-        self.inner.get_chain_info().await
-    }
-
-    async fn get_block_hash(&self, height: L1Height) -> Result<BlockHash, BitcoinRpcError> {
-        self.inner.get_block_hash(height).await
-    }
-
-    async fn get_block_at(&self, height: L1Height) -> Result<Block, BitcoinRpcError> {
-        self.inner.get_block_at(height).await
-    }
-}
-
-impl BitcoinTransactionSource for FailingTransactionSource {
-    async fn get_transaction_block(
-        &self,
-        txid: Txid,
-    ) -> Result<Option<L1BlockCommitment>, BitcoinRpcError> {
-        if self.fail_next_lookup.swap(false, Ordering::SeqCst) {
-            return Err(ClientError::Server(-28, "warming up".into()).into());
-        }
-        self.inner.get_transaction_block(txid).await
-    }
-}
-
 /// Observer DB that stores a queued replacement state once while deposits are being read.
 ///
 /// Injects a snapshot race only; reads and writes otherwise delegate unchanged.
@@ -340,6 +500,13 @@ impl BitcoinObserverDb for ReplayingBitcoinObserverDb {
 
     fn get_deposit(&self, outpoint: OutPoint) -> DbResult<Option<ObservedDeposit>> {
         self.inner.get_deposit(outpoint)
+    }
+
+    fn get_archived_spend(
+        &self,
+        outpoint: OutPoint,
+    ) -> DbResult<Option<crate::l1::observations::ObservedDepositSpend>> {
+        self.inner.get_archived_spend(outpoint)
     }
 
     fn get_deposits(&self) -> DbResult<Vec<ObservedDeposit>> {
@@ -465,42 +632,6 @@ async fn deposit_completes_and_expires_at_confirmation_boundaries() {
 }
 
 #[tokio::test]
-async fn bridge_failure_expires_from_request_confirmation_anchor() {
-    let mut fixture = DepositStatusFixture::new();
-    let request = fixture.request(0);
-    fixture
-        .bitcoin_observer
-        .bitcoin_source
-        .append(vec![request.clone()]);
-    fixture
-        .record_bridge_status(&request, BridgeDepositStatus::Reclaimable)
-        .await;
-    for (confirmations, visible) in [(1, true), (6, true), (11, true), (12, false)] {
-        let current = fixture
-            .bitcoin_observer
-            .observer
-            .status()
-            .tip
-            .map(|tip| tip.height)
-            .unwrap_or(1);
-        fixture
-            .bitcoin_observer
-            .bitcoin_source
-            .append_empty(confirmations - current);
-        fixture.observe().await;
-        fixture
-            .publish_deposits()
-            .await
-            .expect("refresh failed deposit");
-        let rows = fixture.rows().await;
-        assert_eq!(rows.len(), usize::from(visible));
-        if visible {
-            assert_status(&rows[0], DepositStatus::Reclaimable);
-        }
-    }
-}
-
-#[tokio::test]
 async fn silent_bridge_request_becomes_reclaimable_at_recovery_delay() {
     let mut fixture = DepositStatusFixture::new();
     fixture
@@ -534,93 +665,6 @@ async fn silent_bridge_request_becomes_reclaimable_at_recovery_delay() {
     fixture.observe().await;
     fixture.publish_deposits().await.expect("at expiry");
     assert!(fixture.rows().await.is_empty());
-}
-
-#[tokio::test]
-async fn bridge_in_progress_does_not_prevent_recovery_override() {
-    let mut fixture = DepositStatusFixture::new();
-    let request = fixture.request(0);
-    fixture
-        .bitcoin_observer
-        .bitcoin_source
-        .append(vec![request.clone()]);
-    fixture
-        .record_bridge_status(&request, BridgeDepositStatus::InProgress)
-        .await;
-    fixture
-        .bitcoin_observer
-        .bitcoin_source
-        .append_empty(u32::from(OBSERVER_RECOVERY_DELAY) - 1);
-    fixture.observe().await;
-    fixture.publish_deposits().await.expect("recovery override");
-    assert_status(&fixture.rows().await[0], DepositStatus::Reclaimable);
-}
-
-#[tokio::test]
-async fn bridge_complete_without_observed_dt_stays_in_progress() {
-    let mut fixture = DepositStatusFixture::new();
-    let request = fixture.request(0);
-    let deposit = fixture
-        .bitcoin_observer
-        .bridge
-        .make_deposit(&request, TEST_DEPOSIT_INDEX);
-    fixture
-        .bitcoin_observer
-        .bitcoin_source
-        .append(vec![request.clone()]);
-    fixture.observe().await;
-    fixture
-        .record_bridge_status(
-            &request,
-            BridgeDepositStatus::Complete {
-                deposit_txid: deposit.compute_txid(),
-            },
-        )
-        .await;
-    fixture
-        .bitcoin_observer
-        .bitcoin_source
-        .append_empty(u32::from(OBSERVER_RECOVERY_DELAY) + RETENTION as u32);
-    fixture.observe().await;
-    fixture
-        .publish_deposits()
-        .await
-        .expect("completed bridge response");
-    let rows = fixture.rows().await;
-    assert_status(&rows[0], DepositStatus::InProgress);
-    assert_eq!(rows[0].deposit_txid, None);
-}
-
-#[tokio::test]
-async fn mined_deposit_overrides_bridge_failure() {
-    let mut fixture = DepositStatusFixture::new();
-    let request = fixture.request(0);
-    let deposit = fixture
-        .bitcoin_observer
-        .bridge
-        .make_deposit(&request, TEST_DEPOSIT_INDEX);
-    fixture
-        .bitcoin_observer
-        .bitcoin_source
-        .append(vec![request.clone()]);
-    fixture
-        .record_bridge_status(&request, BridgeDepositStatus::Reclaimable)
-        .await;
-    fixture.observe().await;
-    fixture.publish_deposits().await.expect("bridge failure");
-    assert_status(&fixture.rows().await[0], DepositStatus::Reclaimable);
-
-    fixture
-        .bitcoin_observer
-        .bitcoin_source
-        .append(vec![deposit.clone()]);
-    fixture.observe().await;
-    fixture.publish_deposits().await.expect("mined DT wins");
-    assert_status(&fixture.rows().await[0], DepositStatus::InProgress);
-    assert_eq!(
-        fixture.rows().await[0].deposit_txid,
-        Some(deposit.compute_txid())
-    );
 }
 
 #[tokio::test]
@@ -699,7 +743,7 @@ async fn deposit_completion_does_not_advance_protocol_pairing() {
 }
 
 #[tokio::test]
-async fn lagging_observation_keeps_deposits_and_readiness() {
+async fn lagging_observation_keeps_deposits_but_invalidates_readiness() {
     let mut fixture = DepositStatusFixture::new();
     fixture
         .bridge_monitoring
@@ -713,7 +757,7 @@ async fn lagging_observation_keeps_deposits_and_readiness() {
     fixture.publish_deposits().await.expect("first deposits");
     assert!(fixture.bridge_monitoring.context().is_status_available());
 
-    // Later lag or a failed read keeps the last published deposits and the latched readiness.
+    // Later lag keeps cached deposits but makes them unavailable until refreshed.
     fixture
         .bitcoin_observer_status_tx
         .send_modify(|status| status.caught_up = false);
@@ -722,7 +766,7 @@ async fn lagging_observation_keeps_deposits_and_readiness() {
         Err(DepositStatusError::NotReady)
     ));
     assert_eq!(fixture.rows().await.len(), 1);
-    assert!(fixture.bridge_monitoring.context().is_status_available());
+    assert!(!fixture.bridge_monitoring.context().is_status_available());
 }
 
 #[tokio::test]
@@ -794,10 +838,6 @@ async fn rescan_to_same_tip_during_read_keeps_previous_view() {
         .state_during_read
         .lock()
         .expect("replacement state") = Some(rescanned);
-    // A new bridge answer would change the deposit if this read were published.
-    fixture
-        .record_bridge_status(&request, BridgeDepositStatus::Reclaimable)
-        .await;
 
     assert!(matches!(
         fixture.publish_deposits().await,
@@ -807,228 +847,17 @@ async fn rescan_to_same_tip_during_read_keeps_previous_view() {
 }
 
 #[test]
-fn other_spend_is_hidden_regardless_of_bridge_status() {
+fn other_spend_is_hidden() {
     let fixture = DepositStatusFixture::new();
     assert!(fixture
-        .deposit_info(
-            1,
-            Some(DepositSpendEvidence::Consumed),
-            Some(&BridgeDepositStatus::InProgress)
-        )
+        .deposit_info(1, Some(DepositSpendEvidence::Consumed))
         .is_none());
 }
 
 #[test]
 fn unconfirmed_request_is_not_displayed() {
     let fixture = DepositStatusFixture::new();
-    assert!(fixture.deposit_info(0, None, None).is_none());
-}
-
-#[tokio::test]
-async fn bridge_only_deposit_uses_node_confirmations() {
-    let mut fixture = DepositStatusFixture::new();
-    let request = fixture.request(0);
-    let deposit = fixture
-        .bitcoin_observer
-        .bridge
-        .make_deposit(&request, TEST_DEPOSIT_INDEX);
-    fixture
-        .bitcoin_observer
-        .bitcoin_source
-        .append(vec![request.clone()]);
-    fixture
-        .bitcoin_observer
-        .bitcoin_source
-        .append_empty(UNSCANNED_HISTORY);
-    fixture
-        .bitcoin_observer
-        .bitcoin_source
-        .append(vec![deposit.clone()]);
-    fixture.observe().await;
-    // The request predates the first sync, so only the bridge reports this deposit.
-    assert!(fixture.bitcoin_observer.observed_all().is_empty());
-    fixture
-        .record_bridge_status(
-            &request,
-            BridgeDepositStatus::Complete {
-                deposit_txid: deposit.compute_txid(),
-            },
-        )
-        .await;
-
-    fixture
-        .publish_deposits()
-        .await
-        .expect("bridge-only deposit");
-    let rows = fixture.rows().await;
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].deposit_request_txid, request.compute_txid());
-    assert_eq!(rows[0].deposit_txid, Some(deposit.compute_txid()));
-    assert_status(&rows[0], DepositStatus::InProgress);
-
-    // Completion is counted from the reported DT's canonical inclusion on the node.
-    let deposit_height = UNSCANNED_HISTORY + 2;
-    fixture
-        .observe_to(deposit_height + REORG_SAFE_DEPTH - 1)
-        .await;
-    fixture
-        .publish_deposits()
-        .await
-        .expect("bridge-only completion");
-    assert_status(&fixture.rows().await[0], DepositStatus::Complete);
-    // A bridge-only status that still determines a visible deposit is kept.
-    assert_eq!(fixture.saved_bridge_statuses().await.len(), 1);
-}
-
-#[tokio::test]
-async fn retired_observer_row_keeps_bridge_reported_status() {
-    let mut fixture = DepositStatusFixture::new();
-    let request = fixture.request(0);
-    let unmined_deposit = fixture
-        .bitcoin_observer
-        .bridge
-        .make_deposit(&request, TEST_DEPOSIT_INDEX);
-    fixture
-        .bitcoin_observer
-        .bitcoin_source
-        .append(vec![request.clone()]);
-    fixture
-        .record_bridge_status(
-            &request,
-            BridgeDepositStatus::Complete {
-                deposit_txid: unmined_deposit.compute_txid(),
-            },
-        )
-        .await;
-    fixture.observe().await;
-    fixture.publish_deposits().await.expect("observed request");
-    assert_status(&fixture.rows().await[0], DepositStatus::InProgress);
-
-    // Once the request leaves the first-sync window, the observer retires its row.
-    fixture
-        .bitcoin_observer
-        .bitcoin_source
-        .append_empty(UNSCANNED_HISTORY);
-    fixture.observe().await;
-    assert!(fixture.bitcoin_observer.observed_all().is_empty());
-
-    // The bridge fallback derives the same deposit: completion without a mined DT stays in
-    // progress.
-    fixture
-        .publish_deposits()
-        .await
-        .expect("bridge-only request");
-    let rows = fixture.rows().await;
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].deposit_request_txid, request.compute_txid());
-    assert_eq!(rows[0].deposit_txid, None);
-    assert_status(&rows[0], DepositStatus::InProgress);
-    // The deposit is never terminal, so its bridge status is not retired.
-    assert_eq!(
-        fixture.saved_bridge_statuses().await,
-        vec![deposit_request_outpoint(request.compute_txid())]
-    );
-}
-
-#[tokio::test]
-async fn stale_bridge_only_status_is_retired_again_after_late_response() {
-    let mut fixture = DepositStatusFixture::new();
-    let request = fixture.request(0);
-    fixture
-        .bitcoin_observer
-        .bitcoin_source
-        .append(vec![request.clone()]);
-    fixture
-        .bitcoin_observer
-        .bitcoin_source
-        .append_empty(UNSCANNED_HISTORY);
-    fixture.observe().await;
-    fixture
-        .record_bridge_status(&request, BridgeDepositStatus::Reclaimable)
-        .await;
-
-    // The observer does not track the request and the failure is past its visibility window.
-    fixture.publish_deposits().await.expect("stale failure");
-    assert!(fixture.rows().await.is_empty());
-    assert!(fixture.saved_bridge_statuses().await.is_empty());
-
-    // A response already in flight restores the status; the next pass retires it again.
-    fixture
-        .record_bridge_status(&request, BridgeDepositStatus::Reclaimable)
-        .await;
-    assert_eq!(fixture.saved_bridge_statuses().await.len(), 1);
-    fixture.publish_deposits().await.expect("restored failure");
-    assert!(fixture.saved_bridge_statuses().await.is_empty());
-}
-
-#[tokio::test]
-async fn bridge_status_with_observer_row_is_kept_after_expiry() {
-    let mut fixture = DepositStatusFixture::new();
-    let request = fixture.request(0);
-    fixture
-        .bitcoin_observer
-        .bitcoin_source
-        .append(vec![request.clone()]);
-    fixture
-        .record_bridge_status(&request, BridgeDepositStatus::Reclaimable)
-        .await;
-
-    // The deposit is hidden, but the observer still tracks the request, so its status stays.
-    fixture
-        .observe_to(REORG_SAFE_DEPTH + RETENTION as u32)
-        .await;
-    fixture.publish_deposits().await.expect("expired failure");
-    assert!(fixture.rows().await.is_empty());
-    assert!(fixture
-        .bitcoin_observer
-        .observed(deposit_request_outpoint(request.compute_txid()))
-        .is_some());
-    assert_eq!(fixture.saved_bridge_statuses().await.len(), 1);
-}
-
-#[tokio::test]
-async fn observed_request_replaces_bridge_fallback_row() {
-    let mut fixture = DepositStatusFixture::new();
-    let request = fixture.request(0);
-    fixture
-        .bitcoin_observer
-        .bitcoin_source
-        .append(vec![request.clone()]);
-    fixture
-        .record_bridge_status(&request, BridgeDepositStatus::InProgress)
-        .await;
-    fixture.observe().await;
-    fixture.publish_deposits().await.expect("observed request");
-
-    // Both sources know the request; the view holds one row from observer evidence.
-    let rows = fixture.rows().await;
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].deposit_request_txid, request.compute_txid());
-}
-
-#[tokio::test]
-async fn persisted_bridge_failure_survives_restart() {
-    let mut fixture = DepositStatusFixture::new();
-    let request = fixture.request(0);
-    fixture
-        .bitcoin_observer
-        .bitcoin_source
-        .append(vec![request.clone()]);
-    fixture
-        .record_bridge_status(&request, BridgeDepositStatus::Reclaimable)
-        .await;
-    // Rebuild monitoring state from persisted records, as after a backend restart.
-    fixture.restart_bridge_monitoring();
-
-    fixture.observe_to(REORG_SAFE_DEPTH).await;
-    fixture.publish_deposits().await.expect("restored failure");
-    assert_status(&fixture.rows().await[0], DepositStatus::Reclaimable);
-
-    fixture
-        .observe_to(REORG_SAFE_DEPTH + RETENTION as u32)
-        .await;
-    fixture.publish_deposits().await.expect("expired failure");
-    assert!(fixture.rows().await.is_empty());
+    assert!(fixture.deposit_info(0, None).is_none());
 }
 
 #[tokio::test]
@@ -1163,77 +992,6 @@ async fn task_processes_initial_watch_value() {
     assert!(Instant::now() - started < fixture.refresh_interval());
 }
 
-#[tokio::test(start_paused = true)]
-async fn task_retries_failed_lookup_without_new_block() {
-    let mut fixture = DepositStatusFixture::new();
-    let request = fixture.request(0);
-    let deposit = fixture
-        .bitcoin_observer
-        .bridge
-        .make_deposit(&request, TEST_DEPOSIT_INDEX);
-    fixture
-        .bitcoin_observer
-        .bitcoin_source
-        .append(vec![request.clone()]);
-    fixture
-        .bitcoin_observer
-        .bitcoin_source
-        .append_empty(UNSCANNED_HISTORY);
-    fixture
-        .bitcoin_observer
-        .bitcoin_source
-        .append(vec![deposit.clone()]);
-    fixture.observe().await;
-    // A recent reported DT keeps this bridge-only deposit visible.
-    fixture
-        .record_bridge_status(
-            &request,
-            BridgeDepositStatus::Complete {
-                deposit_txid: deposit.compute_txid(),
-            },
-        )
-        .await;
-    fixture
-        .btc_client
-        .fail_next_lookup
-        .store(true, Ordering::SeqCst);
-    let started = Instant::now();
-    let _task = fixture.spawn_task();
-
-    // The bridge-only lookup fails once; the retry timer recovers before any refresh.
-    fixture.wait_for_rows(|rows| !rows.is_empty()).await;
-    assert!(!fixture.btc_client.fail_next_lookup.load(Ordering::SeqCst));
-    assert!(Instant::now() - started < fixture.refresh_interval());
-}
-
-#[tokio::test(start_paused = true)]
-async fn task_applies_changed_bridge_status_at_unchanged_tip() {
-    let mut fixture = DepositStatusFixture::new();
-    let request = fixture.request(0);
-    fixture
-        .bitcoin_observer
-        .bitcoin_source
-        .append(vec![request.clone()]);
-    fixture.observe().await;
-    let started = Instant::now();
-    let _task = fixture.spawn_task();
-    let rows = fixture.wait_for_rows(|rows| !rows.is_empty()).await;
-    assert_status(&rows[0], DepositStatus::InProgress);
-
-    // No block or observer progress follows; the periodic refresh applies the new answer.
-    fixture
-        .record_bridge_status(&request, BridgeDepositStatus::Reclaimable)
-        .await;
-    let rows = fixture
-        .wait_for_rows(|rows| {
-            rows.first()
-                .is_some_and(|row| matches!(row.status, DepositStatus::Reclaimable))
-        })
-        .await;
-    assert_eq!(rows.len(), 1);
-    assert!(Instant::now() - started >= fixture.refresh_interval());
-}
-
 #[test]
 fn maximum_retention_does_not_overflow() {
     let fixture = DepositStatusFixture::with_config(
@@ -1241,7 +999,7 @@ fn maximum_retention_does_not_overflow() {
             .with_deposit_max_tx_confirmations(u64::MAX),
     );
     let row = fixture
-        .deposit_info(u64::MAX, None, Some(&BridgeDepositStatus::Reclaimable))
+        .deposit_info(u64::MAX, None)
         .expect("retention has not elapsed");
     assert_status(&row, DepositStatus::Reclaimable);
 }

@@ -1,31 +1,15 @@
 //! Schema and codec definitions for the bridge-status DB trees.
 
-use bitcoin::OutPoint;
 use strata_bridge_primitives::types::DepositIdx;
 use typed_sled::{schema::TreeName, Schema};
 
 use crate::{
-    db::{
-        macros::{impl_json_value_codec, impl_outpoint_key_codec},
-        types::BridgeDepositStatus,
-    },
+    db::macros::impl_json_value_codec,
     types::{
         ReimbursementStatusCursor, WithdrawalInfo, WithdrawalPairingCursor, WithdrawalSeq,
         WithdrawalStatusCursor,
     },
 };
-
-/// Bridge deposit statuses keyed by request outpoint.
-#[derive(Debug)]
-pub(crate) struct BridgeDepositStatusSchema;
-
-impl Schema for BridgeDepositStatusSchema {
-    const TREE_NAME: TreeName = TreeName("bridge_deposit_status");
-    type Key = OutPoint;
-    type Value = BridgeDepositStatus;
-}
-
-impl_outpoint_key_codec!(BridgeDepositStatusSchema);
 
 /// Withdrawal status rows keyed by bridge deposit index.
 #[derive(Debug)]
@@ -89,7 +73,6 @@ impl Schema for ReimbursementStatusCursorSchema {
 
 // ---- Value codecs ----
 
-impl_json_value_codec!(BridgeDepositStatusSchema, BridgeDepositStatus);
 impl_json_value_codec!(WithdrawalInfoSchema, WithdrawalInfo);
 impl_json_value_codec!(WithdrawalPairingSchema, WithdrawalSeq);
 impl_json_value_codec!(DepositInfoCursorSchema, DepositIdx);

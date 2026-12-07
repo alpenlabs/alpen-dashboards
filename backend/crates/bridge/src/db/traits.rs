@@ -6,11 +6,11 @@ use crate::{
     db::{
         error::DbResult,
         types::{
-            BitcoinObserverState, BridgeDepositStatus, BridgeStatusDbSnapshot, DbIndexerState,
-            DbWithdrawalEventIndex, DbWithdrawalRequest, DbWithdrawalRequestRow,
+            BitcoinObserverState, BridgeStatusDbSnapshot, DbIndexerState, DbWithdrawalEventIndex,
+            DbWithdrawalRequest, DbWithdrawalRequestRow,
         },
     },
-    l1::observations::{BlockObservations, ObservedDeposit},
+    l1::observations::{BlockObservations, ObservedDeposit, ObservedDepositSpend},
     types::{
         ReimbursementStatusCursor, WithdrawalInfo, WithdrawalPairing, WithdrawalPairingCursor,
         WithdrawalStatusCursor,
@@ -56,19 +56,6 @@ pub trait BridgeStatusDb: Send + Sync + 'static {
     /// Loads all persisted status rows, pairings, and cursors.
     fn get_status_snapshot(&self) -> DbResult<BridgeStatusDbSnapshot>;
 
-    /// Atomically stores deposit statuses and flushes them before returning success.
-    ///
-    /// A flush error may occur after the batch has been applied.
-    fn put_bridge_deposit_statuses(
-        &self,
-        statuses: &[(OutPoint, BridgeDepositStatus)],
-    ) -> DbResult<()>;
-
-    /// Atomically deletes deposit statuses and flushes before returning success.
-    ///
-    /// Missing statuses are ignored. A flush error may occur after the batch has been applied.
-    fn del_bridge_deposit_statuses(&self, outpoints: &[OutPoint]) -> DbResult<()>;
-
     /// Inserts or replaces one withdrawal status row.
     fn put_withdrawal_info(&self, deposit_idx: DepositIdx, info: &WithdrawalInfo) -> DbResult<()>;
 
@@ -108,6 +95,9 @@ pub trait BitcoinObserverDb: Send + Sync + 'static {
 
     /// Returns a deposit row by its request outpoint.
     fn get_deposit(&self, outpoint: OutPoint) -> DbResult<Option<ObservedDeposit>>;
+
+    /// Returns finalized spend evidence retained after its display row was retired.
+    fn get_archived_spend(&self, outpoint: OutPoint) -> DbResult<Option<ObservedDepositSpend>>;
 
     /// Returns all stored deposit rows in unspecified order.
     fn get_deposits(&self) -> DbResult<Vec<ObservedDeposit>>;
