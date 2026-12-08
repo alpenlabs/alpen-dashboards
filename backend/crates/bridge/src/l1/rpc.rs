@@ -13,7 +13,8 @@ use strata_retry::{retry_with_backoff_async, RetryConfig};
 use thiserror::Error;
 
 const RPC_IN_WARMUP: i32 = -28;
-const RPC_TRANSACTION_NOT_FOUND: i32 = -5;
+// getrawtransaction returns this generic Core error for an unknown transaction.
+const RPC_INVALID_ADDRESS_OR_KEY: i32 = -5;
 
 /// Failure to construct a Bitcoin RPC client.
 #[derive(Debug, Error)]
@@ -47,6 +48,11 @@ pub(crate) enum BitcoinRpcError {
 #[derive(Debug, Deserialize)]
 struct IndexInfo {
     synced: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct BlockHeaderInfo {
+    height: u64,
 }
 
 /// Network and fully validated chain tip reported by the node.
@@ -199,14 +205,14 @@ impl BitcoinTransactionSource for BitcoinRpcClient {
             .await
         {
             Ok(response) => response,
-            Err(ClientError::Server(RPC_TRANSACTION_NOT_FOUND, _)) => {
+            Err(ClientError::Server(RPC_INVALID_ADDRESS_OR_KEY, _)) => {
                 if self.transaction_index_status().await? != Some(true) {
                     return Err(BitcoinRpcError::TransactionIndexUnavailable);
                 }
                 // Retry after checking the index: it could have finished syncing after the first lookup.
                 match self.request_with_retry("Bitcoin transaction", lookup).await {
                     Ok(response) => response,
-                    Err(ClientError::Server(RPC_TRANSACTION_NOT_FOUND, _)) => return Ok(None),
+                    Err(ClientError::Server(RPC_INVALID_ADDRESS_OR_KEY, _)) => return Ok(None),
                     Err(error) => return Err(error.into()),
                 }
             }
@@ -218,13 +224,14 @@ impl BitcoinTransactionSource for BitcoinRpcClient {
         let Some(hash) = response.block_hash else {
             return Ok(None);
         };
-        let height = self
-            .request_with_retry("Bitcoin transaction block height", || {
-                self.client.get_block_height(&hash)
+        let header_args = [serde_json::json!(hash), serde_json::json!(true)];
+        let header: BlockHeaderInfo = self
+            .request_with_retry("Bitcoin transaction block header", || {
+                self.client.call_raw("getblockheader", &header_args)
             })
             .await?;
-        let height =
-            L1Height::try_from(height).map_err(|_| BitcoinRpcError::HeightOutOfRange(height))?;
+        let height = L1Height::try_from(header.height)
+            .map_err(|_| BitcoinRpcError::HeightOutOfRange(header.height))?;
         Ok(Some(L1BlockCommitment::new(height, hash.to_l1_block_id())))
     }
 }
@@ -338,107 +345,17 @@ mod tests {
         BitcoinRpcClient::new(&make_config(url, max_retries)).expect("Bitcoin RPC client")
     }
 
-    #[tokio::test]
-    async fn bitcoin_rpc_reports_transaction_index_status() {
-        for (indexes, expected) in [
-            (json!({}), None),
-            (json!({"txindex": {"synced": false}}), Some(false)),
-            (json!({"txindex": {"synced": true}}), Some(true)),
-        ] {
-            let server = TestRpcServer::new(vec![json!({"result": indexes})]).await;
-            let actual = make_client(server.url(), 0)
-                .transaction_index_status()
-                .await
-                .expect("index status");
-            assert_eq!(actual, expected);
-            assert_eq!(server.methods(), vec!["getindexinfo"]);
-        }
-    }
-
-    #[tokio::test]
-    async fn missing_transaction_with_no_index_is_not_treated_as_absent() {
-        let server = TestRpcServer::new(vec![
-            json!({"error": {"code": -5, "message": "No such mempool transaction. Use -txindex"}}),
-            json!({"result": {}}),
-        ])
-        .await;
-        let txid = genesis_block(Network::Regtest).txdata[0].compute_txid();
-        assert!(make_client(server.url(), 0)
-            .get_transaction_block(txid)
-            .await
-            .is_err());
-    }
-
-    #[tokio::test]
-    async fn missing_transaction_with_unsynced_index_is_not_treated_as_absent() {
-        let server = TestRpcServer::new(vec![
-            json!({"error": {"code": -5, "message": "No such mempool or blockchain transaction"}}),
-            json!({"result": {"txindex": {"synced": false, "best_block_height": 10}}}),
-        ])
-        .await;
-        let txid = genesis_block(Network::Regtest).txdata[0].compute_txid();
-        assert!(make_client(server.url(), 0)
-            .get_transaction_block(txid)
-            .await
-            .is_err());
-    }
-
-    #[tokio::test]
-    async fn missing_transaction_with_synced_index_is_absent() {
-        let server = TestRpcServer::new(vec![
-            json!({"error": {"code": -5, "message": "No such mempool or blockchain transaction"}}),
-            json!({"result": {"txindex": {"synced": true, "best_block_height": 10}}}),
-            json!({"error": {"code": -5, "message": "No such mempool or blockchain transaction"}}),
-        ])
-        .await;
-        let txid = genesis_block(Network::Regtest).txdata[0].compute_txid();
-        assert!(make_client(server.url(), 0)
-            .get_transaction_block(txid)
-            .await
-            .unwrap()
-            .is_none());
-        assert_eq!(server.attempts(), 3);
-    }
-
-    #[tokio::test]
-    async fn transaction_found_after_index_sync_is_not_treated_as_absent() {
-        let mut tx = genesis_block(Network::Regtest).txdata[0].clone();
-        tx.input.clear();
-        tx.output.clear();
+    fn confirmed_transaction_reply(
+        tx: &bitcoin::Transaction,
+        block_hash: bitcoin::BlockHash,
+    ) -> Value {
         let txid = tx.compute_txid();
-        let server = TestRpcServer::new(vec![
-            json!({"error": {"code": -5, "message": "Transaction unavailable"}}),
-            json!({"result": {"txindex": {"synced": true}}}),
-            json!({"result": {
-                "hex": hex::encode(serialize(&tx)), "txid": txid, "hash": txid,
-                "size": 10, "vsize": 10, "weight": 40, "version": tx.version.0,
-                "locktime": tx.lock_time.to_consensus_u32(), "vin": [], "vout": []
-            }}),
-        ])
-        .await;
-        // A found but unconfirmed transaction still has no containing block.
-        assert!(make_client(server.url(), 0)
-            .get_transaction_block(txid)
-            .await
-            .unwrap()
-            .is_none());
-        assert_eq!(server.attempts(), 3);
-    }
-
-    #[tokio::test]
-    async fn index_info_failure_is_propagated() {
-        let server = TestRpcServer::new(vec![
-            json!({"error": {"code": -5, "message": "Transaction unavailable"}}),
-            json!({"error": {"code": -8, "message": "Index query failed"}}),
-        ])
-        .await;
-        let txid = genesis_block(Network::Regtest).txdata[0].compute_txid();
-        assert!(matches!(
-            make_client(server.url(), 0)
-                .get_transaction_block(txid)
-                .await,
-            Err(BitcoinRpcError::Client(ClientError::Server(-8, _)))
-        ));
+        json!({"result": {
+            "hex": hex::encode(serialize(tx)), "txid": txid, "hash": txid,
+            "size": 10, "vsize": 10, "weight": 40, "version": tx.version.0,
+            "locktime": tx.lock_time.to_consensus_u32(), "vin": [], "vout": [],
+            "blockhash": block_hash
+        }})
     }
 
     fn make_chain_info() -> Value {
@@ -485,6 +402,175 @@ mod tests {
         attempts.fetch_add(1, Ordering::SeqCst);
         // Keep the connection open without a response so the client's configured timeout expires.
         pending().await
+    }
+
+    #[tokio::test]
+    async fn bitcoin_rpc_reports_transaction_index_status() {
+        for (indexes, expected) in [
+            (json!({}), None),
+            (json!({"txindex": {"synced": false}}), Some(false)),
+            (json!({"txindex": {"synced": true}}), Some(true)),
+        ] {
+            let server = TestRpcServer::new(vec![json!({"result": indexes})]).await;
+            let actual = make_client(server.url(), 0)
+                .transaction_index_status()
+                .await
+                .expect("index status");
+            assert_eq!(actual, expected);
+            assert_eq!(server.methods(), vec!["getindexinfo"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn bitcoin_rpc_missing_transaction_without_index_is_an_error() {
+        let server = TestRpcServer::new(vec![
+            json!({"error": {"code": -5, "message": "No such mempool transaction. Use -txindex"}}),
+            json!({"result": {}}),
+        ])
+        .await;
+        let txid = genesis_block(Network::Regtest).txdata[0].compute_txid();
+        assert!(matches!(
+            make_client(server.url(), 0)
+                .get_transaction_block(txid)
+                .await,
+            Err(BitcoinRpcError::TransactionIndexUnavailable)
+        ));
+        assert_eq!(server.attempts(), 2);
+    }
+
+    #[tokio::test]
+    async fn bitcoin_rpc_missing_transaction_with_unsynced_index_is_an_error() {
+        let server = TestRpcServer::new(vec![
+            json!({"error": {"code": -5, "message": "No such mempool or blockchain transaction"}}),
+            json!({"result": {"txindex": {"synced": false, "best_block_height": 10}}}),
+        ])
+        .await;
+        let txid = genesis_block(Network::Regtest).txdata[0].compute_txid();
+        assert!(matches!(
+            make_client(server.url(), 0)
+                .get_transaction_block(txid)
+                .await,
+            Err(BitcoinRpcError::TransactionIndexUnavailable)
+        ));
+        assert_eq!(server.attempts(), 2);
+    }
+
+    #[tokio::test]
+    async fn bitcoin_rpc_missing_transaction_with_synced_index_is_absent() {
+        let server = TestRpcServer::new(vec![
+            json!({"error": {"code": -5, "message": "No such mempool or blockchain transaction"}}),
+            json!({"result": {"txindex": {"synced": true, "best_block_height": 10}}}),
+            json!({"error": {"code": -5, "message": "No such mempool or blockchain transaction"}}),
+        ])
+        .await;
+        let txid = genesis_block(Network::Regtest).txdata[0].compute_txid();
+        assert!(make_client(server.url(), 0)
+            .get_transaction_block(txid)
+            .await
+            .expect("transaction lookup")
+            .is_none());
+        assert_eq!(server.attempts(), 3);
+    }
+
+    #[tokio::test]
+    async fn bitcoin_rpc_mempool_transaction_found_after_index_sync_has_no_block() {
+        let mut tx = genesis_block(Network::Regtest).txdata[0].clone();
+        tx.input.clear();
+        tx.output.clear();
+        let txid = tx.compute_txid();
+        let server = TestRpcServer::new(vec![
+            json!({"error": {"code": -5, "message": "Transaction unavailable"}}),
+            json!({"result": {"txindex": {"synced": true}}}),
+            json!({"result": {
+                "hex": hex::encode(serialize(&tx)), "txid": txid, "hash": txid,
+                "size": 10, "vsize": 10, "weight": 40, "version": tx.version.0,
+                "locktime": tx.lock_time.to_consensus_u32(), "vin": [], "vout": []
+            }}),
+        ])
+        .await;
+        // A found but unconfirmed transaction still has no containing block.
+        assert!(make_client(server.url(), 0)
+            .get_transaction_block(txid)
+            .await
+            .expect("transaction lookup")
+            .is_none());
+        assert_eq!(server.attempts(), 3);
+    }
+
+    #[tokio::test]
+    async fn bitcoin_rpc_index_info_failure_is_propagated() {
+        let server = TestRpcServer::new(vec![
+            json!({"error": {"code": -5, "message": "Transaction unavailable"}}),
+            json!({"error": {"code": -8, "message": "Index query failed"}}),
+        ])
+        .await;
+        let txid = genesis_block(Network::Regtest).txdata[0].compute_txid();
+        assert!(matches!(
+            make_client(server.url(), 0)
+                .get_transaction_block(txid)
+                .await,
+            Err(BitcoinRpcError::Client(ClientError::Server(-8, _)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn bitcoin_rpc_confirmed_transaction_uses_block_header() {
+        let block = genesis_block(Network::Regtest);
+        let mut tx = block.txdata[0].clone();
+        tx.input.clear();
+        tx.output.clear();
+        let hash = block.block_hash();
+        let server = TestRpcServer::new(vec![
+            confirmed_transaction_reply(&tx, hash),
+            json!({"result": {"height": 42}}),
+        ])
+        .await;
+        let result = make_client(server.url(), 0)
+            .get_transaction_block(tx.compute_txid())
+            .await
+            .expect("transaction lookup");
+        assert_eq!(
+            result,
+            Some(L1BlockCommitment::new(42, hash.to_l1_block_id()))
+        );
+        assert_eq!(
+            server.methods(),
+            vec!["getrawtransaction", "getblockheader"]
+        );
+    }
+
+    #[tokio::test]
+    async fn bitcoin_rpc_rejects_mismatched_transaction() {
+        let block = genesis_block(Network::Regtest);
+        let mut tx = block.txdata[0].clone();
+        tx.input.clear();
+        tx.output.clear();
+        let expected = block.txdata[0].compute_txid();
+        let server =
+            TestRpcServer::new(vec![confirmed_transaction_reply(&tx, block.block_hash())]).await;
+        assert!(
+            matches!(make_client(server.url(), 0).get_transaction_block(expected).await,
+            Err(BitcoinRpcError::InvalidTransaction(txid)) if txid == expected)
+        );
+        assert_eq!(server.attempts(), 1);
+    }
+
+    #[tokio::test]
+    async fn bitcoin_rpc_rejects_block_height_out_of_range() {
+        let block = genesis_block(Network::Regtest);
+        let mut tx = block.txdata[0].clone();
+        tx.input.clear();
+        tx.output.clear();
+        let height = u64::from(u32::MAX) + 1;
+        let server = TestRpcServer::new(vec![
+            confirmed_transaction_reply(&tx, block.block_hash()),
+            json!({"result": {"height": height}}),
+        ])
+        .await;
+        assert!(
+            matches!(make_client(server.url(), 0).get_transaction_block(tx.compute_txid()).await,
+            Err(BitcoinRpcError::HeightOutOfRange(actual)) if actual == height)
+        );
     }
 
     #[test]

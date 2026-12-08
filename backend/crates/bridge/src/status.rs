@@ -678,15 +678,28 @@ mod tests {
         assert_eq!(
             transaction_confirmations(&source, txid, make_block(TEST_CHAIN_TIP_HEIGHT, false))
                 .await
-                .unwrap(),
+                .expect("confirmation lookup"),
             0
         );
         source.set_transaction_orphaned(false);
         assert_eq!(
             transaction_confirmations(&source, txid, make_block(TEST_CHAIN_TIP_HEIGHT, false))
                 .await
-                .unwrap(),
+                .expect("confirmation lookup"),
             u64::from(TEST_CHAIN_TIP_HEIGHT)
+        );
+    }
+
+    #[tokio::test]
+    async fn transaction_above_snapshot_tip_has_no_confirmations() {
+        let source = TestBitcoinSource::default();
+        source.set_transaction_height(Some(TEST_CHAIN_TIP_HEIGHT + 1));
+        let txid = Txid::from_byte_array([3; 32]);
+        assert_eq!(
+            transaction_confirmations(&source, txid, make_block(TEST_CHAIN_TIP_HEIGHT, false))
+                .await
+                .expect("confirmation lookup"),
+            0
         );
     }
 
