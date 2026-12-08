@@ -12,6 +12,12 @@ services:
       - "3000:3000"
     volumes:
       - ./backend/data:/usr/src/app/data
+      - type: bind
+        source: ${BRIDGE_PARAMS_PATH:-./docker/bridge-params.toml}
+        target: /usr/src/app/bridge-params.toml
+        read_only: true
+        bind:
+          create_host_path: false
 
   frontend:
     build:
