@@ -5,7 +5,7 @@ use bitcoin::OutPoint;
 use strata_bridge_primitives::types::DepositIdx;
 
 use super::{
-    db::types::{BridgeDepositStatus, BridgeStatusDbSnapshot},
+    db::types::BridgeStatusDbSnapshot,
     types::{
         DepositInfo, OperatorStatus, ReimbursementInfo, ReimbursementStatusCursor, WithdrawalInfo,
         WithdrawalPairing, WithdrawalPairingCursor, WithdrawalSeq, WithdrawalStatusCursor,
@@ -53,9 +53,7 @@ pub(crate) struct WithdrawalPairingState {
 /// In-memory cache for bridge monitoring data
 #[derive(Debug, Default, Clone)]
 pub(crate) struct BridgeStatusCache {
-    bridge_deposit_statuses: BTreeMap<OutPoint, BridgeDepositStatus>,
     deposits: BTreeMap<OutPoint, DepositInfo>,
-    deposit_info_cursor: DepositIdx,
     withdrawal_pairing: WithdrawalPairingState,
     withdrawal_status_cursor: WithdrawalStatusCursor,
     withdrawals: HashMap<DepositIdx, CacheEntry<WithdrawalInfo>>,
@@ -66,10 +64,7 @@ pub(crate) struct BridgeStatusCache {
 
 impl BridgeStatusCache {
     pub(crate) fn from_status_snapshot(snapshot: BridgeStatusDbSnapshot) -> Self {
-        let mut cache = Self {
-            bridge_deposit_statuses: snapshot.bridge_deposit_statuses.into_iter().collect(),
-            ..Self::default()
-        };
+        let mut cache = Self::default();
 
         cache.apply_withdrawal_updates(
             snapshot
@@ -82,29 +77,10 @@ impl BridgeStatusCache {
             &snapshot.withdrawal_pairings,
             snapshot.cursors.withdrawal_pairing,
         );
-        cache.set_deposit_info_cursor(snapshot.cursors.deposit_info);
         cache.set_withdrawal_status_cursor(snapshot.cursors.withdrawal_status);
         cache.set_reimbursement_status_cursor(snapshot.cursors.reimbursement_status);
 
         cache
-    }
-
-    pub(crate) fn bridge_deposit_statuses(&self) -> &BTreeMap<OutPoint, BridgeDepositStatus> {
-        &self.bridge_deposit_statuses
-    }
-
-    pub(crate) fn update_bridge_deposit_statuses(
-        &mut self,
-        statuses: &[(OutPoint, BridgeDepositStatus)],
-    ) {
-        self.bridge_deposit_statuses
-            .extend(statuses.iter().copied());
-    }
-
-    pub(crate) fn purge_bridge_deposit_statuses(&mut self, outpoints: &[OutPoint]) {
-        for outpoint in outpoints {
-            self.bridge_deposit_statuses.remove(outpoint);
-        }
     }
 
     pub(crate) fn deposits(&self) -> Vec<DepositInfo> {
@@ -114,14 +90,6 @@ impl BridgeStatusCache {
     /// Replace all deposit rows; expiry is applied when the rows are derived.
     pub(crate) fn replace_deposits(&mut self, deposits: BTreeMap<OutPoint, DepositInfo>) {
         self.deposits = deposits;
-    }
-
-    pub(crate) fn deposit_info_cursor(&self) -> DepositIdx {
-        self.deposit_info_cursor
-    }
-
-    pub(crate) fn set_deposit_info_cursor(&mut self, cursor: DepositIdx) {
-        self.deposit_info_cursor = cursor;
     }
 
     pub(crate) fn withdrawal_pairing_cursor(&self) -> WithdrawalPairingCursor {

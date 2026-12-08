@@ -19,7 +19,7 @@ use thiserror::Error;
 
 use super::deposits::{DepositError, DepositParams};
 
-const PARAMS_HASH_VERSION: u8 = 1;
+const PARAMS_HASH_VERSION: u8 = 2;
 
 /// Errors loading Bitcoin observation parameters.
 #[derive(Debug, Error)]

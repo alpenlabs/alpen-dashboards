@@ -9,7 +9,7 @@ use crate::{
         macros::{impl_json_value_codec, impl_outpoint_key_codec},
         types::BitcoinObserverState,
     },
-    l1::observations::{BlockObservations, ObservedDeposit},
+    l1::observations::{BlockObservations, ObservedDeposit, ObservedDepositSpend},
 };
 
 /// Observer metadata and scan progress stored under a singleton key.
@@ -32,6 +32,16 @@ impl Schema for DepositObservationSchema {
     type Value = ObservedDeposit;
 }
 
+/// Finalized spend evidence retained for withdrawal pairing after a display row expires.
+#[derive(Debug)]
+pub(crate) struct ArchivedDepositSpendSchema;
+
+impl Schema for ArchivedDepositSpendSchema {
+    const TREE_NAME: TreeName = TreeName("archived_deposit_spend");
+    type Key = OutPoint;
+    type Value = ObservedDepositSpend;
+}
+
 /// Deposit manifests keyed by Bitcoin block height.
 #[derive(Debug)]
 pub(crate) struct BlockObservationsSchema;
@@ -43,7 +53,9 @@ impl Schema for BlockObservationsSchema {
 }
 
 impl_outpoint_key_codec!(DepositObservationSchema);
+impl_outpoint_key_codec!(ArchivedDepositSpendSchema);
 
 impl_json_value_codec!(BitcoinObserverStateSchema, BitcoinObserverState);
 impl_json_value_codec!(DepositObservationSchema, ObservedDeposit);
+impl_json_value_codec!(ArchivedDepositSpendSchema, ObservedDepositSpend);
 impl_json_value_codec!(BlockObservationsSchema, BlockObservations);

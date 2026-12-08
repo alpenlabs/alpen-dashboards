@@ -32,12 +32,22 @@ async fn run_with_context(
     info!("Bitcoin observer starting");
 
     loop {
+        let (poll_generation, was_ready) = context.begin_observer_poll();
         let more_work = tokio::select! {
             biased;
             _ = shutdown.wait_for_shutdown() => break,
             result = observer.poll() => {
-                // A failed poll may still have committed blocks before it stopped.
-                status_tx.send_replace(observer.status().clone());
+                let unchanged = *status_tx.borrow() == *observer.status();
+                let restore = result.is_ok() && unchanged && was_ready;
+                // Publish progress while publication remains blocked. An unchanged,
+                // successful poll can keep the prior snapshot without notifying.
+                if !restore {
+                    status_tx.send_replace(observer.status().clone());
+                }
+                let restored = context.finish_observer_poll(poll_generation, restore);
+                if restore && !restored {
+                    status_tx.send_replace(observer.status().clone());
+                }
                 match result {
                     Ok(()) => !observer.status().caught_up,
                     Err(error) if error.is_retryable() => {

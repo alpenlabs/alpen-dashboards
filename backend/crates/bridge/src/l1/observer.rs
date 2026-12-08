@@ -2,7 +2,7 @@
 
 pub(crate) mod task;
 
-use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
 use bitcoin::{blockdata::constants::genesis_block, Block, Network, OutPoint, Transaction};
 use status_config::BitcoinObserverConfig;
@@ -74,9 +74,6 @@ pub(crate) enum BitcoinObserverError {
     #[error("Bitcoin observation revision {revision} overflows when adding {increments}")]
     RevisionOverflow { revision: u64, increments: u64 },
 
-    #[error("first-sync lookback overflows with deposit_max_tx_confirmations {0}")]
-    LookbackOverflow(u64),
-
     #[error("stored deposit request {outpoint} does not validate under its inclusion parameters")]
     InvalidStoredRequest { outpoint: OutPoint },
 
@@ -116,6 +113,7 @@ pub(crate) struct BitcoinObserver<D: ?Sized, R> {
     config: BitcoinObserverConfig,
     deposit_max_tx_confirmations: u64,
     metadata_checked: bool,
+    cleanup_tip: Option<L1BlockCommitment>,
     status: BitcoinObserverStatus,
 }
 
@@ -134,6 +132,7 @@ impl<D: ?Sized, R> BitcoinObserver<D, R> {
             config,
             deposit_max_tx_confirmations,
             metadata_checked: false,
+            cleanup_tip: None,
             status: BitcoinObserverStatus::default(),
         }
     }
@@ -172,8 +171,16 @@ impl<D: BitcoinObserverDb + ?Sized, R: BitcoinSource> BitcoinObserver<D, R> {
         self.scan_batch(&mut state, &chain).await?;
         self.ensure_chain_tip(&chain).await?;
         self.prune(&state)?;
-        self.retire_deposits(&mut state)?;
-        self.status.caught_up = state.last_processed_block == Some(chain.tip);
+        let caught_up = state.last_processed_block == Some(chain.tip);
+        // Avoid scanning the full deposit table on every historical batch or idle poll.
+        // A failed cleanup is retried even if the tip does not advance.
+        if caught_up
+            && self.cleanup_tip != state.last_processed_block
+            && self.retire_deposits(&mut state)?
+        {
+            self.cleanup_tip = state.last_processed_block;
+        }
+        self.status.caught_up = caught_up;
         Ok(())
     }
 
@@ -193,12 +200,9 @@ impl<D: BitcoinObserverDb + ?Sized, R: BitcoinSource> BitcoinObserver<D, R> {
             }
             return Ok(());
         }
-        let first = initial_scan_height(
-            &self.params,
-            self.config.reorg_safe_depth(),
-            self.deposit_max_tx_confirmations,
-            chain.tip.height,
-        )?;
+        // A request can be spent long after its display window. Start from the
+        // protocol genesis so a fresh observer can recognize every later spend.
+        let first = self.params.genesis_height();
         let anchor_height = initial_anchor_height(
             first,
             chain.tip.height,
@@ -460,33 +464,41 @@ impl<D: BitcoinObserverDb + ?Sized, R: BitcoinSource> BitcoinObserver<D, R> {
         }
     }
 
-    /// Retires deposit rows that a fresh first sync at the stored tip would not hold.
+    /// Retires spent deposits only after their rollback and display windows end.
     ///
     /// The observer is the store's only writer, so retiring between its own batches never
     /// races with a block that is spending or reverting the same row.
     fn retire_deposits(
         &mut self,
         state: &mut BitcoinObserverState,
-    ) -> Result<(), BitcoinObserverError> {
+    ) -> Result<bool, BitcoinObserverError> {
         let Some(tip) = state.last_processed_block else {
-            return Ok(());
+            return Ok(true);
         };
-        let first_tracked = initial_scan_height(
-            &self.params,
-            self.config.reorg_safe_depth(),
-            self.deposit_max_tx_confirmations,
-            tip.height,
-        )?;
         let mut retired = Vec::new();
         for deposit in self.db.get_deposits()? {
-            if deposit.request.inclusion.block.height < first_tracked
-                && !self.has_retained_manifest(&deposit)?
-            {
-                retired.push(deposit.outpoint());
+            // Keep unspent requests, even after their display expires: they can be
+            // spent much later and must remain recognizable across restarts.
+            let Some(spend) = &deposit.spend else {
+                continue;
+            };
+            if self.has_retained_manifest(&deposit)? {
+                continue;
             }
+            if matches!(spend.spend, DepositSpend::Deposit { .. }) {
+                let confirmations =
+                    u64::from(tip.height.saturating_sub(spend.inclusion.block.height)) + 1;
+                let depth = u64::from(self.config.reorg_safe_depth().get());
+                if confirmations < depth
+                    || confirmations - depth < self.deposit_max_tx_confirmations
+                {
+                    continue;
+                }
+            }
+            retired.push(deposit.outpoint());
         }
         if retired.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
 
         let next = next_state(state, state.last_processed_block)?;
@@ -494,11 +506,11 @@ impl<D: BitcoinObserverDb + ?Sized, R: BitcoinSource> BitcoinObserver<D, R> {
             Ok(()) => {
                 *state = next;
                 self.record_progress(state);
-                Ok(())
+                Ok(true)
             }
             Err(error) if error.is_io() => {
                 warn!(%error, "failed to retire Bitcoin deposit rows; will retry next poll");
-                Ok(())
+                Ok(false)
             }
             Err(error) => Err(error.into()),
         }
@@ -539,25 +551,6 @@ fn recognize_deposit_request(
             None
         }
     }
-}
-
-/// Lowest request height a first sync at `tip` would track, before clamping the initial
-/// anchor to the reorg-safe depth.
-pub(crate) fn initial_scan_height(
-    params: &BitcoinParams,
-    reorg_safe_depth: NonZeroU32,
-    deposit_max_tx_confirmations: u64,
-    tip: L1Height,
-) -> Result<L1Height, BitcoinObserverError> {
-    let lookback = u64::from(params.recovery_delay())
-        .max(u64::from(reorg_safe_depth.get()))
-        .checked_add(deposit_max_tx_confirmations)
-        .ok_or(BitcoinObserverError::LookbackOverflow(
-            deposit_max_tx_confirmations,
-        ))?;
-    Ok(params
-        .genesis_height()
-        .max(u64::from(tip).saturating_sub(lookback) as L1Height))
 }
 
 /// Highest manifest-free anchor below `first` that is outside the rollback window.

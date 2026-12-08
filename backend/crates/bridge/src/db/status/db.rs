@@ -1,18 +1,14 @@
 use std::path::Path;
 
 use anyhow::Context;
-use bitcoin::OutPoint;
-use sled::transaction::{TransactionError, TransactionResult};
 use strata_bridge_primitives::types::DepositIdx;
-use typed_sled::{
-    error::Error as TypedSledError, transaction::SledTransactional, SledDb, SledTree,
-};
+use typed_sled::{SledDb, SledTree};
 
 use crate::{
     db::{
         error::{DbError, DbResult},
         traits::BridgeStatusDb,
-        types::{BridgeDepositStatus, BridgeStatusDbSnapshot, StatusCursors},
+        types::{BridgeStatusDbSnapshot, StatusCursors},
     },
     types::{
         ReimbursementStatusCursor, WithdrawalInfo, WithdrawalPairing, WithdrawalPairingCursor,
@@ -21,9 +17,8 @@ use crate::{
 };
 
 use super::schema::{
-    BridgeDepositStatusSchema, DepositInfoCursorSchema, ReimbursementStatusCursorSchema,
-    WithdrawalInfoSchema, WithdrawalPairingCursorSchema, WithdrawalPairingSchema,
-    WithdrawalStatusCursorSchema,
+    DepositInfoCursorSchema, ReimbursementStatusCursorSchema, WithdrawalInfoSchema,
+    WithdrawalPairingCursorSchema, WithdrawalPairingSchema, WithdrawalStatusCursorSchema,
 };
 
 const CURSOR_CELL_KEY: u8 = 0;
@@ -32,7 +27,6 @@ const CURSOR_CELL_KEY: u8 = 0;
 #[derive(Debug)]
 pub struct BridgeStatusDbSled {
     _db: SledDb,
-    bridge_deposit_statuses: SledTree<BridgeDepositStatusSchema>,
     withdrawals: SledTree<WithdrawalInfoSchema>,
     withdrawal_pairings: SledTree<WithdrawalPairingSchema>,
     deposit_info_cursor: SledTree<DepositInfoCursorSchema>,
@@ -70,7 +64,6 @@ impl BridgeStatusDbSled {
         let db = SledDb::new(sled_db)?;
 
         Ok(Self {
-            bridge_deposit_statuses: db.get_tree::<BridgeDepositStatusSchema>()?,
             withdrawals: db.get_tree::<WithdrawalInfoSchema>()?,
             withdrawal_pairings: db.get_tree::<WithdrawalPairingSchema>()?,
             deposit_info_cursor: db.get_tree::<DepositInfoCursorSchema>()?,
@@ -102,10 +95,6 @@ impl BridgeStatusDbSled {
 impl BridgeStatusDb for BridgeStatusDbSled {
     fn get_status_snapshot(&self) -> DbResult<BridgeStatusDbSnapshot> {
         Ok(BridgeStatusDbSnapshot::new(
-            self.bridge_deposit_statuses
-                .iter()
-                .map(|result| result.map_err(DbError::from))
-                .collect::<DbResult<_>>()?,
             self.withdrawals
                 .iter()
                 .map(|result| result.map_err(DbError::from))
@@ -121,41 +110,6 @@ impl BridgeStatusDb for BridgeStatusDbSled {
                 .collect::<DbResult<_>>()?,
             self.status_cursors()?,
         ))
-    }
-
-    fn put_bridge_deposit_statuses(
-        &self,
-        statuses: &[(OutPoint, BridgeDepositStatus)],
-    ) -> DbResult<()> {
-        if statuses.is_empty() {
-            return Ok(());
-        }
-
-        // Typed transaction inserts request one flush on commit and propagate its error.
-        map_tx_result(
-            (&self.bridge_deposit_statuses,).transaction(|(bridge_deposit_statuses,)| {
-                for (outpoint, status) in statuses {
-                    bridge_deposit_statuses.insert(outpoint, status)?;
-                }
-                Ok(())
-            }),
-        )
-    }
-
-    fn del_bridge_deposit_statuses(&self, outpoints: &[OutPoint]) -> DbResult<()> {
-        if outpoints.is_empty() {
-            return Ok(());
-        }
-
-        // Typed transaction removals request one flush on commit and propagate its error.
-        map_tx_result(
-            (&self.bridge_deposit_statuses,).transaction(|(bridge_deposit_statuses,)| {
-                for outpoint in outpoints {
-                    bridge_deposit_statuses.remove(outpoint)?;
-                }
-                Ok(())
-            }),
-        )
     }
 
     fn put_withdrawal_info(&self, deposit_idx: DepositIdx, info: &WithdrawalInfo) -> DbResult<()> {
@@ -219,17 +173,12 @@ impl BridgeStatusDb for BridgeStatusDbSled {
     }
 }
 
-/// Converts a Sled transaction result into a database result.
-fn map_tx_result<T>(result: TransactionResult<T, TypedSledError>) -> DbResult<T> {
-    result.map_err(|error| match error {
-        TransactionError::Abort(error) => error.into(),
-        TransactionError::Storage(error) => error.into(),
-    })
-}
-
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{
+        fs, thread,
+        time::{Duration, Instant},
+    };
 
     use bitcoin::{hashes::Hash, Txid};
     use strata_primitives::buf::Buf32;
@@ -237,7 +186,6 @@ mod tests {
     use super::*;
     use crate::{
         db::status::mock::MockBridgeStatusDb,
-        l1::deposits::deposit_request_outpoint,
         test_utils::make_unique_db_path,
         types::{WithdrawalInfo, WithdrawalPairing, WithdrawalStatus},
     };
@@ -256,7 +204,6 @@ mod tests {
 
     fn assert_empty_snapshot(db: &impl BridgeStatusDb) {
         let snapshot = db.get_status_snapshot().expect("snapshot");
-        assert!(snapshot.bridge_deposit_statuses.is_empty());
         assert!(snapshot.withdrawals.is_empty());
         assert!(snapshot.withdrawal_pairings.is_empty());
         assert_eq!(snapshot.cursors, StatusCursors::default());
@@ -342,97 +289,6 @@ mod tests {
         );
     }
 
-    fn sorted_bridge_deposit_statuses(
-        db: &impl BridgeStatusDb,
-    ) -> Vec<(OutPoint, BridgeDepositStatus)> {
-        let mut statuses = db
-            .get_status_snapshot()
-            .expect("snapshot")
-            .bridge_deposit_statuses;
-        statuses.sort_by_key(|(outpoint, _)| *outpoint);
-        statuses
-    }
-
-    fn assert_bridge_deposit_status_put_updates_only_given_requests(db: &impl BridgeStatusDb) {
-        let first = deposit_request_outpoint(make_txid(1));
-        let second = deposit_request_outpoint(make_txid(2));
-        db.put_bridge_deposit_statuses(&[
-            (first, BridgeDepositStatus::InProgress),
-            (second, BridgeDepositStatus::Reclaimable),
-        ])
-        .expect("save statuses");
-        assert_eq!(
-            sorted_bridge_deposit_statuses(db),
-            vec![
-                (first, BridgeDepositStatus::InProgress),
-                (second, BridgeDepositStatus::Reclaimable)
-            ]
-        );
-
-        // Updating one request replaces its status and keeps the other request's.
-        let complete = BridgeDepositStatus::Complete {
-            deposit_txid: make_txid(3),
-        };
-        db.put_bridge_deposit_statuses(&[(first, complete)])
-            .expect("complete first deposit");
-        db.put_bridge_deposit_statuses(&[]).expect("empty batch");
-        assert_eq!(
-            sorted_bridge_deposit_statuses(db),
-            vec![
-                (first, complete),
-                (second, BridgeDepositStatus::Reclaimable)
-            ]
-        );
-    }
-
-    #[test]
-    fn bridge_deposit_status_put_updates_only_given_requests_sled() {
-        assert_bridge_deposit_status_put_updates_only_given_requests(
-            &BridgeStatusDbSled::open_temporary().expect("open DB"),
-        );
-    }
-
-    #[test]
-    fn bridge_deposit_status_put_updates_only_given_requests_mock() {
-        assert_bridge_deposit_status_put_updates_only_given_requests(&MockBridgeStatusDb::default());
-    }
-
-    fn assert_bridge_deposit_status_delete_removes_only_given_requests(db: &impl BridgeStatusDb) {
-        let retired = deposit_request_outpoint(make_txid(1));
-        let kept = deposit_request_outpoint(make_txid(2));
-        db.put_bridge_deposit_statuses(&[
-            (retired, BridgeDepositStatus::Reclaimable),
-            (kept, BridgeDepositStatus::InProgress),
-        ])
-        .expect("save statuses");
-
-        // Deleting one request keeps the other; missing statuses and empty batches are no-ops.
-        let missing = deposit_request_outpoint(make_txid(3));
-        db.del_bridge_deposit_statuses(&[retired, missing])
-            .expect("delete status");
-        db.del_bridge_deposit_statuses(&[]).expect("empty batch");
-        assert_eq!(
-            db.get_status_snapshot()
-                .expect("snapshot")
-                .bridge_deposit_statuses,
-            vec![(kept, BridgeDepositStatus::InProgress)]
-        );
-    }
-
-    #[test]
-    fn bridge_deposit_status_delete_removes_only_given_requests_sled() {
-        assert_bridge_deposit_status_delete_removes_only_given_requests(
-            &BridgeStatusDbSled::open_temporary().expect("open DB"),
-        );
-    }
-
-    #[test]
-    fn bridge_deposit_status_delete_removes_only_given_requests_mock() {
-        assert_bridge_deposit_status_delete_removes_only_given_requests(
-            &MockBridgeStatusDb::default(),
-        );
-    }
-
     #[test]
     fn new_status_db_returns_empty_snapshot_sled() {
         let db = BridgeStatusDbSled::open_temporary().expect("open db");
@@ -466,32 +322,54 @@ mod tests {
         assert_pairing_range_delete_removes_only_rows_in_range(&MockBridgeStatusDb::default());
     }
 
+    // Sled wraps the OS error as ErrorKind::Other and includes its kind in the message.
+    fn is_temporarily_locked(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| {
+            matches!(cause.downcast_ref::<sled::Error>(), Some(sled::Error::Io(io)) if io.to_string().starts_with("could not acquire lock on ") && io.to_string().contains("kind: WouldBlock"))
+        })
+    }
+
+    // Sled can briefly retain its file lock while its background work shuts down.
+    // Retry only that transient condition; other database errors fail immediately.
+    fn reopen_after_unlock(path: &Path) -> anyhow::Result<BridgeStatusDbSled> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match BridgeStatusDbSled::open(path) {
+                Ok(db) => return Ok(db),
+                Err(error) => {
+                    if !is_temporarily_locked(&error) || Instant::now() >= deadline {
+                        return Err(error);
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reopen_waits_for_a_temporarily_held_sled_lock() {
+        let path = make_unique_db_path("bridge_status_db_lock");
+        let db = BridgeStatusDbSled::open(&path).expect("open db");
+        let error = BridgeStatusDbSled::open(&path).expect_err("lock is held");
+        assert!(is_temporarily_locked(&error));
+        let holder = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            drop(db);
+        });
+        let reopened = reopen_after_unlock(&path).expect("reopen after lock release");
+        holder.join().expect("lock holder");
+        drop(reopened);
+        fs::remove_dir_all(path).expect("remove test database");
+    }
+
     #[test]
     fn status_rows_persist_across_reopen() {
         let path = make_unique_db_path("bridge_status_db_reopen");
         let withdrawal = make_withdrawal_info(9, WithdrawalStatus::Complete);
         let deposit_info_cursor = 42;
-        let statuses = [
-            (
-                deposit_request_outpoint(make_txid(1)),
-                BridgeDepositStatus::InProgress,
-            ),
-            (
-                deposit_request_outpoint(make_txid(2)),
-                BridgeDepositStatus::Reclaimable,
-            ),
-            (
-                deposit_request_outpoint(make_txid(3)),
-                BridgeDepositStatus::Complete {
-                    deposit_txid: make_txid(4),
-                },
-            ),
-        ];
 
         {
             let db = BridgeStatusDbSled::open(&path).expect("open db");
-            db.put_bridge_deposit_statuses(&statuses)
-                .expect("put deposit statuses");
             db.put_withdrawal_info(7, &withdrawal)
                 .expect("put withdrawal");
             db.put_deposit_info_cursor(deposit_info_cursor)
@@ -499,11 +377,8 @@ mod tests {
         }
 
         {
-            let db = BridgeStatusDbSled::open(&path).expect("reopen db");
+            let db = reopen_after_unlock(&path).expect("reopen db");
             let snapshot = db.get_status_snapshot().expect("snapshot");
-            let mut restored_statuses = snapshot.bridge_deposit_statuses;
-            restored_statuses.sort_by_key(|(outpoint, _)| *outpoint);
-            assert_eq!(restored_statuses, statuses);
             assert_eq!(snapshot.withdrawals.len(), 1);
             assert_eq!(snapshot.withdrawals[0].0, 7);
             assert_eq!(

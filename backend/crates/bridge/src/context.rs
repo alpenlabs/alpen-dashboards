@@ -1,5 +1,5 @@
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 
@@ -28,7 +28,7 @@ pub struct BridgeMonitoringContext<B> {
     withdrawal_index_db: Arc<dyn WithdrawalIndexerDb>,
     state: BridgeMonitoringState,
     initial_status_poll_completed: AtomicBool,
-    initial_deposits_published: AtomicBool,
+    deposit_generation: AtomicU64,
     initial_status_available: Notify,
 }
 
@@ -65,7 +65,7 @@ impl<B> BridgeMonitoringContext<B> {
             withdrawal_index_db,
             state,
             initial_status_poll_completed: AtomicBool::new(false),
-            initial_deposits_published: AtomicBool::new(false),
+            deposit_generation: AtomicU64::new(0),
             initial_status_available: Notify::new(),
         })
     }
@@ -115,9 +115,72 @@ impl<B> BridgeMonitoringContext<B> {
         self.mark_initial_condition(&self.initial_status_poll_completed);
     }
 
-    /// Marks the first deposit statuses from a caught-up observer as published.
+    /// Capture the generation before deriving a deposit snapshot.
+    pub(crate) fn deposit_generation(&self) -> Option<u64> {
+        let current = self.deposit_generation.load(Ordering::SeqCst);
+        (current & 2 == 0).then_some(current & !3)
+    }
+
+    /// Publish readiness only if observation has not invalidated this generation.
+    pub(crate) fn mark_deposits_published(&self, generation: u64) -> bool {
+        let marked = self
+            .deposit_generation
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                (current & !3 == generation && current & 2 == 0).then_some(generation | 1)
+            })
+            .is_ok();
+        if marked && self.is_status_available() {
+            self.initial_status_available.notify_waiters();
+        }
+        marked
+    }
+
+    #[cfg(test)]
     pub(crate) fn mark_initial_deposits_published(&self) {
-        self.mark_initial_condition(&self.initial_deposits_published);
+        self.mark_deposits_published(self.deposit_generation().expect("observer idle"));
+    }
+
+    /// Invalidate the current snapshot and prevent an older publisher restoring readiness.
+    pub(crate) fn invalidate_deposits(&self) {
+        self.deposit_generation
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                Some((current & !3).wrapping_add(4) | (current & 2))
+            })
+            .expect("generation update");
+    }
+
+    /// Block snapshot publication while the observer can change its database or status.
+    pub(crate) fn begin_observer_poll(&self) -> (u64, bool) {
+        let previous = self
+            .deposit_generation
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                Some((current & !3).wrapping_add(4) | 2)
+            })
+            .expect("generation update");
+        ((previous & !3).wrapping_add(4), previous & 1 != 0)
+    }
+
+    /// Finish after publishing observer progress. An unchanged successful poll can
+    /// restore the prior snapshot without recomputing the entire deposit table.
+    pub(crate) fn finish_observer_poll(&self, generation: u64, restore: bool) -> bool {
+        let previous = self
+            .deposit_generation
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                let safe_to_restore = restore && current & !3 == generation;
+                Some((current & !3) | u64::from(safe_to_restore))
+            })
+            .expect("generation update");
+        let restored = restore && previous & !3 == generation;
+        if restored && self.is_status_available() {
+            self.initial_status_available.notify_waiters();
+        }
+        restored
+    }
+
+    pub(crate) fn status_generation(&self) -> Option<u64> {
+        let generation = self.deposit_generation.load(Ordering::SeqCst);
+        (generation & 3 == 1 && self.initial_status_poll_completed.load(Ordering::SeqCst))
+            .then_some(generation)
     }
 
     pub(crate) fn initial_status_wait_timeout(&self) -> Duration {
@@ -131,10 +194,9 @@ impl<B> BridgeMonitoringContext<B> {
         }
     }
 
-    /// Whether the first status poll and the first deposit statuses have both completed.
+    /// Whether the first status poll completed and deposit statuses are current.
     pub(crate) fn is_status_available(&self) -> bool {
-        self.initial_status_poll_completed.load(Ordering::SeqCst)
-            && self.initial_deposits_published.load(Ordering::SeqCst)
+        self.status_generation().is_some()
     }
 
     pub(crate) async fn wait_until_initial_status(&self) {
@@ -197,17 +259,14 @@ mod tests {
         let context = make_context();
         let info = make_deposit_info(DepositStatus::Complete);
 
-        assert!(
-            context
-                .state()
-                .replace_deposits(
-                    &Default::default(),
-                    [(deposit_request_outpoint(info.deposit_request_txid), info)]
-                        .into_iter()
-                        .collect(),
-                )
-                .await
-        );
+        context
+            .state()
+            .replace_deposits(
+                [(deposit_request_outpoint(info.deposit_request_txid), info)]
+                    .into_iter()
+                    .collect(),
+            )
+            .await;
 
         let status = context.bridge_status().await;
 
@@ -253,6 +312,44 @@ mod tests {
         // Readiness latches: repeating either condition does not reset it.
         context.mark_initial_deposits_published();
         assert!(context.is_status_available());
+    }
+
+    #[test]
+    fn invalidation_rejects_an_inflight_snapshot() {
+        let context = make_context();
+        context.mark_initial_status_poll_completed();
+        let generation = context.deposit_generation().unwrap();
+        context.invalidate_deposits();
+        assert!(!context.mark_deposits_published(generation));
+        assert!(!context.is_status_available());
+        assert!(context.mark_deposits_published(context.deposit_generation().unwrap()));
+        assert!(context.is_status_available());
+    }
+
+    #[test]
+    fn observer_poll_blocks_inflight_and_new_publishers() {
+        let context = make_context();
+        context.mark_initial_status_poll_completed();
+        context.mark_initial_deposits_published();
+        let old_generation = context.deposit_generation().unwrap();
+        let (poll_generation, was_ready) = context.begin_observer_poll();
+        assert!(was_ready);
+        assert!(!context.is_status_available());
+        assert!(!context.mark_deposits_published(old_generation));
+        assert_eq!(context.deposit_generation(), None);
+        context.finish_observer_poll(poll_generation, false);
+        assert!(!context.is_status_available());
+        assert!(context.mark_deposits_published(context.deposit_generation().unwrap()));
+        assert!(context.is_status_available());
+        let (poll_generation, was_ready) = context.begin_observer_poll();
+        assert!(was_ready);
+        context.finish_observer_poll(poll_generation, true);
+        assert!(context.is_status_available());
+        let (poll_generation, was_ready) = context.begin_observer_poll();
+        assert!(was_ready);
+        context.invalidate_deposits();
+        assert!(!context.finish_observer_poll(poll_generation, true));
+        assert!(!context.is_status_available());
     }
 
     #[tokio::test]

@@ -6,15 +6,13 @@ use bitcoin::{blockdata::constants::genesis_block, Amount, Network, TxOut};
 use bitcoind_async_client::error::ClientError;
 use status_config::test_utils::make_bitcoin_observer_config;
 use strata_btc_types::BlockHashExt;
-use strata_identifiers::L1Height;
 
-use super::{initial_scan_height, BitcoinObserver, BitcoinObserverError, BitcoinObserverStatus};
+use super::{BitcoinObserver, BitcoinObserverError, BitcoinObserverStatus};
 use crate::{
     db::{bitcoin_observer::db::BitcoinObserverDbSled, traits::BitcoinObserverDb},
     l1::{
         deposits::{deposit_request_outpoint, DepositSpend},
         params::BitcoinParams,
-        rpc::BitcoinSource,
         test_utils::{
             make_bitcoin_params, make_observer_bridge, make_params_toml, make_request_spend,
             BitcoinObserverFixture, BlockWriteFailure, MockBitcoinSource, TestBridgeOperators,
@@ -221,64 +219,6 @@ async fn observer_ignores_invalid_requests() {
             .caught_up
     );
     assert!(fixture.observed_all().is_empty());
-}
-
-#[tokio::test]
-async fn observer_ignores_deposit_for_unscanned_request() {
-    let mut fixture = make_fixture();
-    let request_tx = fixture.user_wallet.make_request(fixture.bridge.params(), 0);
-    fixture.bitcoin_source.append(vec![request_tx.clone()]);
-    let params = make_bitcoin_params(&[(&fixture.bridge, 1)]);
-    let depth = make_bitcoin_observer_config().reorg_safe_depth();
-    // Move the initial scan beyond the request using the production visibility boundary.
-    let mut tip = 1;
-    while initial_scan_height(&params, depth, OBSERVER_MAX_TX_CONFIRMATIONS, tip)
-        .expect("first height")
-        <= 1
-    {
-        fixture.bitcoin_source.append_empty(1);
-        tip += 1;
-    }
-    fixture.bitcoin_source.append(vec![fixture
-        .bridge
-        .make_deposit(&request_tx, TEST_DEPOSIT_INDEX)]);
-
-    // A later DT cannot create a row when its DRT was outside the initial scan.
-    assert!(fixture.poll().await.expect("first sync").caught_up);
-    assert!(fixture.observed_all().is_empty());
-}
-
-#[tokio::test]
-async fn observer_includes_request_at_first_sync_boundary() {
-    let mut fixture = make_fixture();
-    fixture.bitcoin_source.append_empty(2);
-    let request_tx = fixture.user_wallet.make_request(fixture.bridge.params(), 0);
-    fixture.bitcoin_source.append(vec![request_tx.clone()]);
-    let params = make_bitcoin_params(&[(&fixture.bridge, 1)]);
-    let mut tip = 3;
-    while initial_scan_height(
-        &params,
-        make_bitcoin_observer_config().reorg_safe_depth(),
-        OBSERVER_MAX_TX_CONFIRMATIONS,
-        tip,
-    )
-    .expect("first height")
-        < 3
-    {
-        fixture.bitcoin_source.append_empty(1);
-        tip += 1;
-    }
-
-    fixture.poll().await.expect("scan boundary request");
-    assert!(fixture
-        .observed(deposit_request_outpoint(request_tx.compute_txid()))
-        .is_some());
-    // The manifest-free anchor is immediately before the visibility boundary here.
-    assert!(fixture
-        .db
-        .get_block_observations(2)
-        .expect("anchor lookup")
-        .is_none());
 }
 
 #[tokio::test]
@@ -1068,139 +1008,59 @@ async fn observer_restores_requests_and_progress_after_sled_reopen() {
     fs::remove_dir_all(path).expect("remove test DB");
 }
 
-#[test]
-fn observer_checks_first_sync_lookback_overflow() {
-    let bridge = make_observer_bridge();
-    assert!(matches!(
-        initial_scan_height(
-            &make_bitcoin_params(&[(&bridge, 1)]),
-            make_bitcoin_observer_config().reorg_safe_depth(),
-            u64::MAX,
-            100
-        ),
-        Err(BitcoinObserverError::LookbackOverflow(u64::MAX))
-    ));
-}
-
 #[tokio::test]
-async fn observer_retires_rows_leaving_first_sync_window() {
+async fn old_unspent_request_survives_restart_and_late_deposit() {
     let mut fixture = make_fixture();
-    let unspent = fixture.user_wallet.make_request(fixture.bridge.params(), 0);
-    let deposited = fixture.user_wallet.make_request(fixture.bridge.params(), 1);
-    let deposit = fixture.bridge.make_deposit(&deposited, TEST_DEPOSIT_INDEX);
-    fixture.bitcoin_source.append(vec![unspent, deposited]);
-    fixture.bitcoin_source.append(vec![deposit]);
-    observe_last_tracked_tip(&mut fixture, 1).await;
-    // A fresh first sync at this tip would still scan height 1, so both rows remain.
-    assert_eq!(fixture.observed_all().len(), 2);
-    let before = fixture.observer.status().clone();
-
-    // One more block moves height 1 below the window; spent and unspent rows are retired.
-    fixture.bitcoin_source.append_empty(1);
-    let after = poll_to_tip(&mut fixture).await;
-    assert!(fixture.observed_all().is_empty());
-    // Applying the block and retiring the rows are separate revisions.
-    assert_eq!(after.revision, before.revision + 2);
-    assert_eq!(
-        fixture
-            .db
-            .get_observer_state()
-            .expect("state")
-            .expect("initialized")
-            .revision,
-        after.revision
-    );
-}
-
-#[tokio::test]
-async fn observer_keeps_old_rows_until_manifests_are_pruned() {
-    let mut fixture = make_fixture();
-    let request_tx = fixture.user_wallet.make_request(fixture.bridge.params(), 0);
-    let outpoint = deposit_request_outpoint(request_tx.compute_txid());
-    fixture.bitcoin_source.append(vec![request_tx.clone()]);
-    observe_last_tracked_tip(&mut fixture, 1).await;
-
-    // The request leaves the window in the same block that spends it, so that block's
-    // manifest can still revert the spend.
-    fixture.bitcoin_source.append(vec![fixture
-        .bridge
-        .make_deposit(&request_tx, TEST_DEPOSIT_INDEX)]);
-    let spend_height = poll_to_tip(&mut fixture)
-        .await
-        .tip
-        .expect("spend block")
-        .height;
-    assert!(fixture
-        .observed(outpoint)
-        .expect("retained row")
-        .spend
-        .is_some());
-
-    // The spend manifest is pruned once the tip is `reorg_safe_depth` blocks past it.
-    let depth = make_bitcoin_observer_config().reorg_safe_depth().get();
-    fixture.bitcoin_source.append_empty(depth - 1);
+    let request = fixture.user_wallet.make_request(fixture.bridge.params(), 0);
+    let outpoint = deposit_request_outpoint(request.compute_txid());
+    fixture.bitcoin_source.append(vec![request.clone()]);
+    fixture.bitcoin_source.append_empty(100);
     poll_to_tip(&mut fixture).await;
-    assert!(fixture.observed(outpoint).is_some());
-
-    // A failed manifest prune leaves the spend manifest, which postpones retirement.
-    fixture.db.fail_prune();
-    fixture.bitcoin_source.append_empty(1);
-    poll_to_tip(&mut fixture).await;
-    assert!(fixture
-        .db
-        .get_block_observations(spend_height)
-        .expect("spend manifest")
-        .is_some());
-    assert!(fixture.observed(outpoint).is_some());
-
-    // The next poll prunes the manifest and retires the row without a new block.
-    poll_to_tip(&mut fixture).await;
-    assert!(fixture.observed(outpoint).is_none());
-    fixture.db.assert_faults_consumed();
-}
-
-#[tokio::test]
-async fn retired_request_stays_retired_after_restart_and_later_deposit() {
-    let mut fixture = make_fixture();
-    let request_tx = fixture.user_wallet.make_request(fixture.bridge.params(), 0);
-    fixture.bitcoin_source.append(vec![request_tx.clone()]);
-    observe_last_tracked_tip(&mut fixture, 1).await;
-    fixture.bitcoin_source.append_empty(1);
-    poll_to_tip(&mut fixture).await;
-    assert!(fixture.observed_all().is_empty());
-
-    // A restarted observer keeps the retirement, and a later DT is an untracked spend.
+    assert!(fixture.observed(outpoint).unwrap().spend.is_none());
     fixture.restart(
         make_bitcoin_params(&[(&fixture.bridge, 1)]),
         make_bitcoin_observer_config(),
     );
-    fixture.bitcoin_source.append(vec![fixture
-        .bridge
-        .make_deposit(&request_tx, TEST_DEPOSIT_INDEX)]);
+    let deposit = fixture.bridge.make_deposit(&request, TEST_DEPOSIT_INDEX);
+    fixture.bitcoin_source.append(vec![deposit.clone()]);
     poll_to_tip(&mut fixture).await;
-    assert!(fixture.observed_all().is_empty());
+    assert!(
+        matches!(fixture.observed(outpoint).unwrap().spend.unwrap().spend,
+        DepositSpend::Deposit { txid, .. } if txid == deposit.compute_txid())
+    );
+    // Keep the late DT throughout its own visibility window, regardless of DRT age.
+    let depth = make_bitcoin_observer_config().reorg_safe_depth().get();
+    fixture
+        .bitcoin_source
+        .append_empty(depth + OBSERVER_MAX_TX_CONFIRMATIONS as u32 - 2);
+    poll_to_tip(&mut fixture).await;
+    assert!(fixture.observed(outpoint).is_some());
+    fixture.bitcoin_source.append_empty(1);
+    poll_to_tip(&mut fixture).await;
+    assert!(fixture.observed(outpoint).is_none());
 }
 
 #[tokio::test]
-async fn observer_retries_failed_deposit_retirement() {
+async fn spent_row_retirement_retries_after_storage_failure() {
     let mut fixture = make_fixture();
+    let request = fixture.user_wallet.make_request(fixture.bridge.params(), 0);
+    let outpoint = deposit_request_outpoint(request.compute_txid());
+    fixture.bitcoin_source.append(vec![request.clone()]);
     fixture.bitcoin_source.append(vec![fixture
-        .user_wallet
-        .make_request(fixture.bridge.params(), 0)]);
-    observe_last_tracked_tip(&mut fixture, 1).await;
-    let before = fixture.observer.status().clone();
-
-    // Storage I/O failure keeps the row and the revision; observation itself succeeds.
+        .bridge
+        .make_deposit(&request, TEST_DEPOSIT_INDEX)]);
+    poll_to_tip(&mut fixture).await;
+    let depth = make_bitcoin_observer_config().reorg_safe_depth().get();
+    fixture
+        .bitcoin_source
+        .append_empty(depth + OBSERVER_MAX_TX_CONFIRMATIONS as u32 - 2);
+    poll_to_tip(&mut fixture).await;
     fixture.db.fail_deposit_deletion();
     fixture.bitcoin_source.append_empty(1);
-    let failed = poll_to_tip(&mut fixture).await;
-    assert_eq!(fixture.observed_all().len(), 1);
-    assert_eq!(failed.revision, before.revision + 1);
-
-    // The next poll retries without a new block.
-    let retried = poll_to_tip(&mut fixture).await;
-    assert!(fixture.observed_all().is_empty());
-    assert_eq!(retried.revision, failed.revision + 1);
+    poll_to_tip(&mut fixture).await;
+    assert!(fixture.observed(outpoint).is_some());
+    poll_to_tip(&mut fixture).await;
+    assert!(fixture.observed(outpoint).is_none());
     fixture.db.assert_faults_consumed();
 }
 
@@ -1230,27 +1090,4 @@ async fn poll_to_tip(fixture: &mut BitcoinObserverFixture) -> BitcoinObserverSta
             return status;
         }
     }
-}
-
-/// Observes empty blocks up to the last tip whose first sync would still scan `height`.
-async fn observe_last_tracked_tip(fixture: &mut BitcoinObserverFixture, height: L1Height) {
-    let params = make_bitcoin_params(&[(&fixture.bridge, 1)]);
-    let depth = make_bitcoin_observer_config().reorg_safe_depth();
-    loop {
-        let tip = fixture
-            .bitcoin_source
-            .get_chain_info()
-            .await
-            .expect("chain tip")
-            .tip
-            .height;
-        let next_first =
-            initial_scan_height(&params, depth, OBSERVER_MAX_TX_CONFIRMATIONS, tip + 1)
-                .expect("first-sync height");
-        if next_first > height {
-            break;
-        }
-        fixture.bitcoin_source.append_empty(1);
-    }
-    poll_to_tip(fixture).await;
 }
