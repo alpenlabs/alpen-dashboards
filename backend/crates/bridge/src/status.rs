@@ -169,8 +169,8 @@ async fn refresh_operator_statuses<B>(context: &BridgeMonitoringContext<B>) {
     context.state().update_operators(operator_statuses).await;
 }
 
-async fn fetch_chain_tip(
-    context: &BridgeMonitoringContext<impl BitcoinTransactionSource>,
+async fn fetch_chain_tip<B: BitcoinSource>(
+    context: &BridgeMonitoringContext<B>,
 ) -> Option<L1BlockCommitment> {
     match context.btc_client().get_chain_info().await {
         Ok(info) => {
@@ -523,8 +523,7 @@ mod tests {
     };
 
     use crate::db::{
-        status::mock::MockBridgeStatusDb, traits::BridgeStatusDb,
-        withdrawal_index::mock::MockWithdrawalIndexerDb,
+        status::mock::MockBridgeStatusDb, withdrawal_index::mock::MockWithdrawalIndexerDb,
     };
     use crate::l1::rpc::{BitcoinChainInfo, BitcoinRpcError};
     use crate::test_utils::make_bridge_context;
@@ -564,22 +563,18 @@ mod tests {
     }
 
     fn make_monitoring_fixture(server: &TestRpcServer) -> BridgeStatusFixture<TestBitcoinSource> {
-        make_status_fixture(
-            make_monitoring_config(server),
-            MockBridgeStatusDb::default(),
-        )
+        make_status_fixture(make_monitoring_config(server))
     }
 
     /// Monitoring fixture whose Bitcoin client is a [`TestBitcoinSource`].
     fn make_status_fixture(
         config: BridgeMonitoringConfig,
-        status_db: impl BridgeStatusDb,
     ) -> BridgeStatusFixture<TestBitcoinSource> {
         BridgeStatusFixture::from_context(make_bridge_context(
             config,
             Arc::new(TestBitcoinSource::default()),
             MockWithdrawalIndexerDb::default(),
-            status_db,
+            MockBridgeStatusDb::default(),
         ))
     }
 
@@ -662,13 +657,6 @@ mod tests {
         }
     }
 
-    async fn make_monitoring_server(
-        replies: Vec<Value>,
-        _fail_tip: Arc<AtomicBool>,
-    ) -> TestRpcServer {
-        TestRpcServer::new(replies).await
-    }
-
     #[tokio::test]
     async fn orphaned_transaction_has_no_confirmations() {
         let source = TestBitcoinSource::default();
@@ -714,15 +702,12 @@ mod tests {
 
     #[tokio::test]
     async fn pairing_waits_for_an_indexed_withdrawal_before_polling_deposits() {
-        let server = make_monitoring_server(
-            vec![
-                json!({"result": 1}),
-                json!({"result": [0]}),
-                json!({"result": 1}),
-                json!({"result": [0]}),
-            ],
-            Arc::new(AtomicBool::new(false)),
-        )
+        let server = TestRpcServer::new(vec![
+            json!({"result": 1}),
+            json!({"result": [0]}),
+            json!({"result": 1}),
+            json!({"result": [0]}),
+        ])
         .await;
         let fixture = make_monitoring_fixture(&server);
         let observed = make_deposit_info(DepositStatus::InProgress);
@@ -750,14 +735,11 @@ mod tests {
 
     #[tokio::test]
     async fn operator_failure_reports_offline_and_continues_refresh() {
-        let server = make_monitoring_server(
-            vec![
-                make_rpc_error_reply(),
-                json!({"result": [0]}),
-                make_completed_deposit_reply(),
-            ],
-            Arc::new(AtomicBool::new(false)),
-        )
+        let server = TestRpcServer::new(vec![
+            make_rpc_error_reply(),
+            json!({"result": [0]}),
+            make_completed_deposit_reply(),
+        ])
         .await;
         let fixture = make_monitoring_fixture(&server);
 
@@ -777,16 +759,13 @@ mod tests {
     async fn failed_status_lookups_keep_rows_and_cursors() {
         let previous_reimbursement = make_reimbursement_info(4, ReimbursementStatus::InProgress);
         // Keep the tip and deposit indices available so the poll attempts all three status queries.
-        let server = make_monitoring_server(
-            vec![
-                json!({"result": 1}),   // Operator uptime.
-                json!({"result": [0]}), // Known deposit indices.
-                make_rpc_error_reply(), // Deposit info lookup fails.
-                make_rpc_error_reply(), // Withdrawal status lookup fails.
-                make_rpc_error_reply(), // Reimbursement status lookup fails.
-            ],
-            Arc::new(AtomicBool::new(false)),
-        )
+        let server = TestRpcServer::new(vec![
+            json!({"result": 1}),   // Operator uptime.
+            json!({"result": [0]}), // Known deposit indices.
+            make_rpc_error_reply(), // Deposit info lookup fails.
+            make_rpc_error_reply(), // Withdrawal status lookup fails.
+            make_rpc_error_reply(), // Reimbursement status lookup fails.
+        ])
         .await;
         let fixture = make_monitoring_fixture(&server);
 
@@ -838,15 +817,12 @@ mod tests {
     async fn absent_status_answers_keep_rows_and_cursors() {
         let previous_reimbursement = make_reimbursement_info(4, ReimbursementStatus::InProgress);
         // Return valid null responses for withdrawal and reimbursement queries, not RPC errors.
-        let server = make_monitoring_server(
-            vec![
-                json!({"result": 1}),    // Operator uptime.
-                json!({"result": []}),   // No deposit info queries this poll.
-                json!({"result": null}), // No withdrawal status returned.
-                json!({"result": null}), // No reimbursement status returned.
-            ],
-            Arc::new(AtomicBool::new(false)),
-        )
+        let server = TestRpcServer::new(vec![
+            json!({"result": 1}),    // Operator uptime.
+            json!({"result": []}),   // No deposit info queries this poll.
+            json!({"result": null}), // No withdrawal status returned.
+            json!({"result": null}), // No reimbursement status returned.
+        ])
         .await;
         let fixture = make_monitoring_fixture(&server);
 
@@ -951,19 +927,16 @@ mod tests {
         let reimbursement_reply = json!({"result": RpcReimbursementStatus::InProgress {
             claim_txid, phase: RpcClaimPhase::Claimed,
         }});
-        let server = make_monitoring_server(
-            vec![
-                json!({"result": 1}),
-                make_rpc_error_reply(),
-                withdrawal_reply.clone(),
-                reimbursement_reply.clone(),
-                json!({"result": 1}),
-                json!({"result": [0]}),
-                withdrawal_reply,
-                reimbursement_reply,
-            ],
-            Arc::new(AtomicBool::new(false)),
-        )
+        let server = TestRpcServer::new(vec![
+            json!({"result": 1}),
+            make_rpc_error_reply(),
+            withdrawal_reply.clone(),
+            reimbursement_reply.clone(),
+            json!({"result": 1}),
+            json!({"result": [0]}),
+            withdrawal_reply,
+            reimbursement_reply,
+        ])
         .await;
         let fixture = make_monitoring_fixture(&server);
         fixture.index_withdrawal_event(1);
@@ -1026,18 +999,14 @@ mod tests {
 
     #[tokio::test]
     async fn tip_failure_preserves_rows_and_does_not_pair_without_l1_evidence() {
-        let fail_tip = Arc::new(AtomicBool::new(true));
-        let server = make_monitoring_server(
-            vec![
-                json!({"result": 1}),
-                json!({"result": [0]}),
-                make_completed_deposit_reply(),
-                json!({"result": 1}),
-                json!({"result": [0]}),
-                make_completed_deposit_reply(),
-            ],
-            Arc::clone(&fail_tip),
-        )
+        let server = TestRpcServer::new(vec![
+            json!({"result": 1}),
+            json!({"result": [0]}),
+            make_completed_deposit_reply(),
+            json!({"result": 1}),
+            json!({"result": [0]}),
+            make_completed_deposit_reply(),
+        ])
         .await;
         let fixture = make_monitoring_fixture(&server);
         fixture.context().btc_client().set_tip_failure(true);
@@ -1090,12 +1059,10 @@ mod tests {
 
     #[tokio::test]
     async fn missing_pairing_index_is_reported_without_advancing() {
-        let server = make_monitoring_server(
-            vec![json!({"result": 1}), json!({"result": [352, 353]})],
-            Arc::new(AtomicBool::new(true)),
-        )
-        .await;
+        let server =
+            TestRpcServer::new(vec![json!({"result": 1}), json!({"result": [352, 353]})]).await;
         let fixture = make_monitoring_fixture(&server);
+        fixture.context().btc_client().set_tip_failure(true);
         fixture.index_withdrawal_event(1);
         assert_eq!(
             refresh_bridge_status(fixture.context()).await,
@@ -1110,17 +1077,14 @@ mod tests {
 
     #[tokio::test]
     async fn tip_failure_fetches_only_pairing_candidates() {
-        let server = make_monitoring_server(
-            vec![
-                json!({"result": 1}),
-                json!({"result": [0, 1]}),
-                make_completed_deposit_reply(),
-            ],
-            Arc::new(AtomicBool::new(true)),
-        )
+        let server = TestRpcServer::new(vec![
+            json!({"result": 1}),
+            json!({"result": [0, 1]}),
+            make_completed_deposit_reply(),
+        ])
         .await;
         let config = make_monitoring_config(&server).with_withdrawal_pairing_batch_size(1);
-        let fixture = make_status_fixture(config, MockBridgeStatusDb::default());
+        let fixture = make_status_fixture(config);
         fixture.context().btc_client().set_tip_failure(true);
 
         // The pairing batch only needs the first deposit.
@@ -1151,15 +1115,12 @@ mod tests {
     async fn withdrawal_failure_preserves_completion_and_allows_reimbursement() {
         let claim_txid = Txid::from_byte_array([4; 32]);
         let payout_txid = Txid::from_byte_array([5; 32]);
-        let server = make_monitoring_server(
-            vec![
-                json!({"result": 1}),
-                json!({"result": []}),
-                make_rpc_error_reply(),
-                json!({"result": RpcReimbursementStatus::Complete { claim_txid, payout_txid }}),
-            ],
-            Arc::new(AtomicBool::new(false)),
-        )
+        let server = TestRpcServer::new(vec![
+            json!({"result": 1}),
+            json!({"result": []}),
+            make_rpc_error_reply(),
+            json!({"result": RpcReimbursementStatus::Complete { claim_txid, payout_txid }}),
+        ])
         .await;
         let fixture = make_monitoring_fixture(&server);
         fixture.index_withdrawal_event(1);
@@ -1197,7 +1158,7 @@ mod tests {
 
     /// Runs the pairing step for completed deposits from the current pairing cursor.
     async fn pair_completed_deposits(
-        fixture: &BridgeStatusFixture<impl BitcoinTransactionSource>,
+        fixture: &BridgeStatusFixture<impl Sized>,
         deposit_indices: &[DepositIdx],
     ) -> Vec<WithdrawalPairing> {
         let pairing_cursor = fixture.state().withdrawal_pairing_cursor().await;
@@ -1342,11 +1303,7 @@ mod tests {
             } else {
                 json!({"result": []})
             };
-            let server = make_monitoring_server(
-                vec![json!({"result": 1}), indices_reply],
-                Arc::new(AtomicBool::new(fail_tip)),
-            )
-            .await;
+            let server = TestRpcServer::new(vec![json!({"result": 1}), indices_reply]).await;
             let fixture = make_monitoring_fixture(&server);
             fixture.context().btc_client().set_tip_failure(fail_tip);
             let deposit = make_deposit_info(DepositStatus::Complete);

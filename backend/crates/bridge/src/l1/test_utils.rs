@@ -39,7 +39,7 @@ use super::{
     observations::{BlockObservations, ObservedDeposit},
     observer::{BitcoinObserver, BitcoinObserverError, BitcoinObserverStatus},
     params::BitcoinParams,
-    rpc::{BitcoinChainInfo, BitcoinRpcError, BitcoinSource, BitcoinTransactionSource},
+    rpc::{BitcoinChainInfo, BitcoinRpcError, BitcoinSource},
 };
 use crate::db::{
     bitcoin_observer::mock::MockBitcoinObserverDb,
@@ -491,27 +491,6 @@ impl BitcoinSource for MockBitcoinSource {
             .get(height as usize)
             .cloned()
             .ok_or_else(|| ClientError::Server(-8, "height beyond tip".into()).into())
-    }
-}
-
-impl BitcoinTransactionSource for MockBitcoinSource {
-    async fn get_transaction_block(
-        &self,
-        txid: Txid,
-    ) -> Result<Option<L1BlockCommitment>, BitcoinRpcError> {
-        let chain = self.chain.lock().expect("test chain");
-        Ok(chain.blocks.iter().enumerate().find_map(|(height, block)| {
-            block
-                .txdata
-                .iter()
-                .any(|tx| tx.compute_txid() == txid)
-                .then(|| {
-                    L1BlockCommitment::new(
-                        L1Height::try_from(height).expect("test height"),
-                        block.block_hash().to_l1_block_id(),
-                    )
-                })
-        }))
     }
 }
 
