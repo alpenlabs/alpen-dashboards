@@ -124,6 +124,16 @@ impl BitcoinRpcClient {
         })
     }
 
+    /// Returns whether txindex is synced, or `None` when the index is disabled.
+    pub async fn transaction_index_status(&self) -> Result<Option<bool>, ClientError> {
+        let indexes: HashMap<String, IndexInfo> = self
+            .request_with_retry("Bitcoin index info", || {
+                self.client.call_raw("getindexinfo", &[])
+            })
+            .await?;
+        Ok(indexes.get("txindex").map(|index| index.synced))
+    }
+
     async fn request_with_retry<T, F, Fut>(
         &self,
         name: &str,
@@ -190,12 +200,7 @@ impl BitcoinTransactionSource for BitcoinRpcClient {
         {
             Ok(response) => response,
             Err(ClientError::Server(RPC_TRANSACTION_NOT_FOUND, _)) => {
-                let indexes: HashMap<String, IndexInfo> = self
-                    .request_with_retry("Bitcoin index info", || {
-                        self.client.call_raw("getindexinfo", &[])
-                    })
-                    .await?;
-                if !indexes.get("txindex").is_some_and(|index| index.synced) {
+                if self.transaction_index_status().await? != Some(true) {
                     return Err(BitcoinRpcError::TransactionIndexUnavailable);
                 }
                 // Retry after checking the index: it could have finished syncing after the first lookup.
@@ -331,6 +336,23 @@ mod tests {
 
     fn make_client(url: &str, max_retries: u16) -> BitcoinRpcClient {
         BitcoinRpcClient::new(&make_config(url, max_retries)).expect("Bitcoin RPC client")
+    }
+
+    #[tokio::test]
+    async fn bitcoin_rpc_reports_transaction_index_status() {
+        for (indexes, expected) in [
+            (json!({}), None),
+            (json!({"txindex": {"synced": false}}), Some(false)),
+            (json!({"txindex": {"synced": true}}), Some(true)),
+        ] {
+            let server = TestRpcServer::new(vec![json!({"result": indexes})]).await;
+            let actual = make_client(server.url(), 0)
+                .transaction_index_status()
+                .await
+                .expect("index status");
+            assert_eq!(actual, expected);
+            assert_eq!(server.methods(), vec!["getindexinfo"]);
+        }
     }
 
     #[tokio::test]

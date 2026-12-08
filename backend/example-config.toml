@@ -2,7 +2,8 @@
 datadir     = "data"
 params_path = "bridge-params.toml"
 
-# Bitcoin Core RPC connection. Historical blocks from bridge genesis must be available.
+# Bitcoin Core RPC connection. Historical blocks from bridge genesis and a fully synced
+# transaction index (txindex=1) are required.
 [bitcoin]
   request_timeout_s = 30
   rpc_password      = "replace-with-rpc-password"

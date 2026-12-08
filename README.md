@@ -51,7 +51,8 @@ Provide the bridge parameters for your deployment at `docker/bridge-params.toml`
 or set `BRIDGE_PARAMS_PATH` to the file's path on the host. The file is mounted
 read-only at the path expected by the bundled backend config. Supply appropriate
 Bitcoin and bridge RPC settings for your deployment as well; the bundled example
-contains placeholders and localhost addresses.
+contains placeholders and localhost addresses. The Bitcoin node also needs a fully
+synced transaction index (`txindex=1`).
 
 ```bash
 docker compose up --build
