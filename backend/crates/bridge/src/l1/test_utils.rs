@@ -590,6 +590,13 @@ impl BitcoinObserverDb for FailingBitcoinObserverDb {
         self.inner.get_deposit(outpoint)
     }
 
+    fn get_archived_spend(
+        &self,
+        outpoint: OutPoint,
+    ) -> DbResult<Option<crate::l1::observations::ObservedDepositSpend>> {
+        self.inner.get_archived_spend(outpoint)
+    }
+
     fn get_deposits(&self) -> DbResult<Vec<ObservedDeposit>> {
         self.inner.get_deposits()
     }

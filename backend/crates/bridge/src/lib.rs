@@ -18,8 +18,8 @@ pub use db::{
     error::{DbError, DbResult, WithdrawalIndexConsistencyError},
     traits::{BridgeStatusDb, WithdrawalIndexerDb},
     types::{
-        BridgeDepositStatus, BridgeStatusDbSnapshot, DbIndexerState, DbWithdrawalEventIndex,
-        DbWithdrawalEventKey, DbWithdrawalRequest, DbWithdrawalRequestRow, StatusCursors,
+        BridgeStatusDbSnapshot, DbIndexerState, DbWithdrawalEventIndex, DbWithdrawalEventKey,
+        DbWithdrawalRequest, DbWithdrawalRequestRow, StatusCursors,
     },
     BitcoinObserverDbSled, BridgeStatusDbSled, WithdrawalIndexerDbSled,
 };
