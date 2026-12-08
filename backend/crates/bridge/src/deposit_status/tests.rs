@@ -152,6 +152,39 @@ async fn skipped_unspent_drt_does_not_block_later_withdrawal_pairing() {
 }
 
 #[tokio::test]
+async fn failed_drt_waits_if_observer_is_behind_bitcoin_tip() {
+    let mut fixture = DepositStatusFixture::new();
+    let request = fixture.request(0);
+    fixture
+        .bitcoin_observer
+        .bitcoin_source
+        .append(vec![request.clone()]);
+    fixture.observe().await;
+    let response = RpcDepositInfo {
+        deposit_idx: TEST_DEPOSIT_INDEX,
+        deposit_request_txid: request.compute_txid(),
+        status: RpcDepositStatus::Failed {
+            reason: "Deposit cap reached".into(),
+        },
+    };
+    // A DT can exist beyond the observer's committed tip. Do not skip until caught up.
+    let dt = fixture
+        .bitcoin_observer
+        .bridge
+        .make_deposit(&request, TEST_DEPOSIT_INDEX);
+    fixture.bitcoin_observer.bitcoin_source.append(vec![dt]);
+    assert_status(
+        &fixture.pairing_info(&response).await,
+        DepositStatus::InProgress,
+    );
+    fixture.observe().await;
+    assert_status(
+        &fixture.pairing_info(&response).await,
+        DepositStatus::InProgress,
+    );
+}
+
+#[tokio::test]
 async fn observed_dt_takes_precedence_over_failed_bridge_answer() {
     let mut fixture = DepositStatusFixture::new();
     let request = fixture.request(0);
