@@ -4,15 +4,20 @@ use axum::Json;
 use bitcoin::Txid;
 use std::{collections::BTreeSet, sync::Arc};
 use strata_bridge_primitives::types::DepositIdx;
-use strata_bridge_rpc::types::RpcOperatorStatus;
+use strata_bridge_rpc::types::{RpcDepositInfo, RpcOperatorStatus};
+use strata_btc_types::BlockHashExt;
 use strata_primitives::L1Height;
 use strata_tasks::ShutdownGuard;
 
 use super::{
     bridge_rpc,
     context::BridgeMonitoringContext,
-    l1::esplora::EsploraClient,
-    state::{BridgeMonitoringState, DepositInfoUpdate, ReimbursementInfoUpdate},
+    l1::{
+        deposits::{deposit_request_outpoint, DepositSpend},
+        esplora::EsploraClient,
+        rpc::{BitcoinRpcClient, BitcoinSource},
+    },
+    state::ReimbursementInfoUpdate,
     types::{
         BridgeStatus, DepositInfo, DepositStatus, OperatorStatus, ReimbursementInfo,
         ReimbursementStatus, WithdrawalPairing, WithdrawalPairingCursor,
@@ -24,22 +29,6 @@ use super::{
 use tokio::time::{interval, timeout, Duration};
 use tracing::{error, info, warn};
 
-/// Deposit indices selected for status updates and withdrawal pairing.
-struct DepositRefreshCandidates {
-    status_candidates: BTreeSet<DepositIdx>,
-    pairing_candidates: WithdrawalPairingCandidates,
-}
-
-impl DepositRefreshCandidates {
-    /// Returns the deduplicated indices needed by status refresh and pairing.
-    fn deposit_indices(&self) -> Vec<DepositIdx> {
-        self.status_candidates
-            .union(&self.pairing_candidates.deposit_indices)
-            .copied()
-            .collect()
-    }
-}
-
 /// Pairing cursor and candidate deposit indices.
 struct WithdrawalPairingCandidates {
     cursor: WithdrawalPairingCursor,
@@ -48,20 +37,34 @@ struct WithdrawalPairingCandidates {
 
 /// Periodically fetch bridge status and update bridge cache.
 pub async fn bridge_monitoring_task(
-    context: Arc<BridgeMonitoringContext>,
+    context: Arc<BridgeMonitoringContext<BitcoinRpcClient>>,
+    shutdown: ShutdownGuard,
+) -> Result<()> {
+    run_bridge_monitoring(context, shutdown).await
+}
+
+async fn run_bridge_monitoring<B: BitcoinSource>(
+    context: Arc<BridgeMonitoringContext<B>>,
     shutdown: ShutdownGuard,
 ) -> Result<()> {
     let mut interval = interval(Duration::from_secs(
         context.config().status_refetch_interval(),
     ));
 
+    let mut last_pairing_gap = None;
     loop {
         tokio::select! {
             _ = shutdown.wait_for_shutdown() => break,
             _ = interval.tick() => {}
         }
 
-        refresh_bridge_status(&context).await;
+        let pairing_gap = refresh_bridge_status(&context).await;
+        if pairing_gap != last_pairing_gap {
+            if let Some((expected, first_available)) = pairing_gap {
+                warn!(expected, first_available, "withdrawal pairing is waiting for a missing deposit index; the bridge returned later indices");
+            }
+            last_pairing_gap = pairing_gap;
+        }
 
         context.mark_initial_status_poll_completed();
     }
@@ -70,37 +73,59 @@ pub async fn bridge_monitoring_task(
 }
 
 /// Refreshes operator, deposit, withdrawal, and reimbursement statuses.
-async fn refresh_bridge_status(context: &BridgeMonitoringContext) {
+async fn refresh_bridge_status<B: BitcoinSource>(
+    context: &BridgeMonitoringContext<B>,
+) -> Option<(DepositIdx, DepositIdx)> {
     refresh_operator_statuses(context).await;
+    let mut pairing_gap = None;
 
     let tip = fetch_chain_tip(context).await;
     let indices = fetch_deposit_indices(context).await;
 
     if let Some(indices) = &indices {
-        let candidates = select_deposit_refresh_candidates(
-            context.state(),
-            indices,
-            tip,
-            context.config().withdrawal_pairing_batch_size(),
-        )
-        .await;
-        let deposit_infos =
-            get_deposit_infos(context.bridge_rpc(), &candidates.deposit_indices()).await;
+        let cursor = context.state().withdrawal_pairing_cursor().await;
+        let candidates = WithdrawalPairingCandidates {
+            cursor,
+            deposit_indices: select_pairing_deposit_candidates(
+                indices,
+                cursor,
+                context.config().withdrawal_pairing_batch_size(),
+            )
+            .into_iter()
+            .collect(),
+        };
+        let has_pending_withdrawal = match context.withdrawal_index_db().max_withdrawal_seq() {
+            Ok(max) => max.is_some_and(|max| max >= cursor.next_withdrawal_seq),
+            Err(error) => {
+                warn!(%error, "failed to inspect indexed withdrawals; pairing will retry");
+                false
+            }
+        };
+        if has_pending_withdrawal {
+            if candidates.deposit_indices.is_empty() {
+                // TODO: support epochs with missing historical indices once the correct
+                // withdrawal-sequence anchor can be established without guessing.
+                pairing_gap = indices
+                    .iter()
+                    .copied()
+                    .filter(|index| *index > cursor.next_deposit_idx)
+                    .min()
+                    .map(|first| (cursor.next_deposit_idx, first));
+            }
+            let responses = get_deposit_infos(
+                context.bridge_rpc(),
+                &candidates
+                    .deposit_indices
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>(),
+            )
+            .await;
+            let deposit_infos = pairing_deposit_infos(context, &responses).await;
 
-        // Deposit statuses need confirmation counts, which require the current Bitcoin tip.
-        if let Some(tip) = tip {
-            refresh_deposit_statuses(context, tip, &candidates.status_candidates, &deposit_infos)
-                .await;
+            // Pairing also checks the Bitcoin observer and its node before advancing.
+            pair_indexed_withdrawals(context, indices, &candidates, &deposit_infos).await;
         }
-
-        // Pairing uses bridge answers and indexed requests, so it can proceed without a tip.
-        pair_indexed_withdrawals(
-            context,
-            indices,
-            &candidates.pairing_candidates,
-            &deposit_infos,
-        )
-        .await;
     }
 
     if let Some(tip) = tip {
@@ -111,14 +136,15 @@ async fn refresh_bridge_status(context: &BridgeMonitoringContext) {
         refresh_reimbursement_statuses(context, tip).await;
     }
 
-    // Without the tip, we skipped deposit, withdrawal and reimbursement status updates.
-    // Without deposit indices, we skipped deposit status updates and withdrawal pairing.
+    // Without the tip, withdrawal and reimbursement status updates are skipped.
+    // Without deposit indices, withdrawal pairing is skipped.
     if tip.is_none() || indices.is_none() {
         warn!("bridge status refresh will retry on the next poll");
     }
+    pairing_gap
 }
 
-async fn refresh_operator_statuses(context: &BridgeMonitoringContext) {
+async fn refresh_operator_statuses<B>(context: &BridgeMonitoringContext<B>) {
     let mut operator_statuses = Vec::new();
 
     for operator in context.config().operators() {
@@ -142,7 +168,7 @@ async fn refresh_operator_statuses(context: &BridgeMonitoringContext) {
     context.state().update_operators(operator_statuses).await;
 }
 
-async fn fetch_chain_tip(context: &BridgeMonitoringContext) -> Option<L1Height> {
+async fn fetch_chain_tip<B>(context: &BridgeMonitoringContext<B>) -> Option<L1Height> {
     match context.esplora().get_tip_height().await {
         Ok(chain_tip_height) => {
             info!(%chain_tip_height, "bitcoin chain tip");
@@ -155,7 +181,7 @@ async fn fetch_chain_tip(context: &BridgeMonitoringContext) -> Option<L1Height> 
     }
 }
 
-async fn fetch_deposit_indices(context: &BridgeMonitoringContext) -> Option<Vec<DepositIdx>> {
+async fn fetch_deposit_indices<B>(context: &BridgeMonitoringContext<B>) -> Option<Vec<DepositIdx>> {
     match bridge_rpc::get_deposit_indices(context.bridge_rpc()).await {
         Ok(indices) => Some(indices),
         Err(error) => {
@@ -165,67 +191,93 @@ async fn fetch_deposit_indices(context: &BridgeMonitoringContext) -> Option<Vec<
     }
 }
 
-/// Selects deposit-status and pairing candidates from the current monitoring state.
-async fn select_deposit_refresh_candidates(
-    state: &BridgeMonitoringState,
-    deposit_indices: &[DepositIdx],
-    tip: Option<L1Height>,
-    pairing_batch_size: usize,
-) -> DepositRefreshCandidates {
-    // Without a tip, only pairing needs deposit info; status-only candidates wait for another poll.
-    let status_candidates: BTreeSet<_> = if tip.is_some() {
-        state
-            .select_deposit_info_candidates(deposit_indices)
-            .await
-            .into_iter()
-            .collect()
-    } else {
-        BTreeSet::new()
+/// Bridge answers provide request outpoints, but pairing decisions require canonical,
+/// sufficiently confirmed L1 spend evidence.
+pub(crate) async fn pairing_deposit_infos<B: BitcoinSource>(
+    context: &BridgeMonitoringContext<B>,
+    responses: &[RpcDepositInfo],
+) -> Vec<(DepositIdx, DepositInfo)> {
+    let mut infos = responses
+        .iter()
+        .map(|response| {
+            (
+                response.deposit_idx,
+                DepositInfo {
+                    deposit_request_txid: response.deposit_request_txid,
+                    deposit_txid: None,
+                    status: DepositStatus::InProgress,
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    if responses.is_empty() {
+        return infos;
+    }
+    let db = context.bitcoin_observer_db();
+    let state = match db.get_observer_state() {
+        Ok(Some(state)) => state,
+        _ => return infos,
     };
-    let pairing_cursor = state.withdrawal_pairing_cursor().await;
-    let pairing_candidates: BTreeSet<_> =
-        select_pairing_deposit_candidates(deposit_indices, pairing_cursor, pairing_batch_size)
-            .into_iter()
-            .collect();
-    DepositRefreshCandidates {
-        status_candidates,
-        pairing_candidates: WithdrawalPairingCandidates {
-            cursor: pairing_cursor,
-            deposit_indices: pairing_candidates,
-        },
+    let Some(tip) = state.last_processed_block else {
+        return infos;
+    };
+    let node = context.btc_client();
+    let canonical = match node.get_chain_info().await {
+        Ok(chain)
+            if chain.network == context.params().network() && chain.tip.height >= tip.height =>
+        {
+            matches!(node.get_block_hash(tip.height).await, Ok(hash) if hash.to_l1_block_id() == tip.blkid)
+        }
+        _ => false,
+    };
+    if !canonical {
+        return infos;
     }
+    for (response, (_, info)) in responses.iter().zip(infos.iter_mut()) {
+        let outpoint = deposit_request_outpoint(response.deposit_request_txid);
+        let spend = match db.get_deposit(outpoint) {
+            Ok(Some(row)) => row.spend,
+            Ok(None) => match db.get_archived_spend(outpoint) {
+                Ok(spend) => spend,
+                Err(_) => continue,
+            },
+            Err(_) => continue,
+        };
+        let Some(spend) = spend else { continue };
+        let Some(distance) = tip.height.checked_sub(spend.inclusion.block.height) else {
+            continue;
+        };
+        // A reorg of exactly the configured depth is supported, so only a spend
+        // beyond that boundary can safely advance the irreversible pairing cursor.
+        if u64::from(distance)
+            < u64::from(context.bitcoin_observer_config().reorg_safe_depth().get())
+        {
+            continue;
+        }
+        match spend.spend {
+            DepositSpend::Deposit { txid, deposit_idx }
+                if u64::from(deposit_idx) == u64::from(response.deposit_idx) =>
+            {
+                info.status = DepositStatus::Complete;
+                info.deposit_txid = Some(txid);
+            }
+            DepositSpend::Reclaim { .. } | DepositSpend::Other { .. } => {
+                info.status = DepositStatus::Reclaimable;
+            }
+            _ => {}
+        }
+    }
+    // A reorg or another observer write during the read invalidates all L1 decisions.
+    if !matches!(db.get_observer_state(), Ok(Some(current)) if current == state) {
+        for (_, info) in &mut infos {
+            info.status = DepositStatus::InProgress;
+            info.deposit_txid = None;
+        }
+    }
+    infos
 }
 
-async fn refresh_deposit_statuses(
-    context: &BridgeMonitoringContext,
-    tip: L1Height,
-    candidates: &BTreeSet<DepositIdx>,
-    deposit_infos: &[(DepositIdx, DepositInfo)],
-) {
-    let updates = get_deposit_info_updates(
-        context.esplora(),
-        tip,
-        deposit_infos
-            .iter()
-            .copied()
-            .filter(|(deposit_idx, _)| candidates.contains(deposit_idx))
-            .collect(),
-    )
-    .await;
-    if let Err(error) = context
-        .state()
-        .apply_deposit_info_updates(
-            context.status_db(),
-            updates,
-            context.config().max_tx_confirmations(),
-        )
-        .await
-    {
-        warn!(%error, "failed to persist deposit status updates");
-    }
-}
-
-async fn refresh_withdrawal_statuses(context: &BridgeMonitoringContext, tip: L1Height) {
+async fn refresh_withdrawal_statuses<B>(context: &BridgeMonitoringContext<B>, tip: L1Height) {
     let candidates = context.state().select_withdrawal_status_candidates().await;
     let updates = get_withdrawal_updates(
         context.bridge_rpc(),
@@ -249,7 +301,7 @@ async fn refresh_withdrawal_statuses(context: &BridgeMonitoringContext, tip: L1H
     }
 }
 
-async fn refresh_reimbursement_statuses(context: &BridgeMonitoringContext, tip: L1Height) {
+async fn refresh_reimbursement_statuses<B>(context: &BridgeMonitoringContext<B>, tip: L1Height) {
     let candidates = context
         .state()
         .select_reimbursement_status_candidates()
@@ -270,8 +322,8 @@ async fn refresh_reimbursement_statuses(context: &BridgeMonitoringContext, tip: 
 }
 
 /// Pairs indexed withdrawal requests with candidate deposits and persists the pairings.
-async fn pair_indexed_withdrawals(
-    context: &BridgeMonitoringContext,
+async fn pair_indexed_withdrawals<B>(
+    context: &BridgeMonitoringContext<B>,
     known_deposit_indices: &[DepositIdx],
     candidates: &WithdrawalPairingCandidates,
     deposit_infos: &[(DepositIdx, DepositInfo)],
@@ -319,8 +371,7 @@ fn select_pairing_deposit_candidates(
     batch_size: usize,
 ) -> Vec<DepositIdx> {
     // This collects the contiguous deposit-index window known to the bridge.
-    // The state pairing planner additionally checks deposit status and skips
-    // failed deposits without consuming withdrawal requests.
+    // The state pairing planner additionally checks L1-derived spend evidence.
     let deposit_indices = deposit_indices.iter().copied().collect::<BTreeSet<_>>();
     let mut next_deposit_idx = pairing_cursor.next_deposit_idx;
     let mut indices = Vec::new();
@@ -340,7 +391,7 @@ fn select_pairing_deposit_candidates(
 async fn get_deposit_infos(
     rpc_manager: &bridge_rpc::RpcClientManager,
     deposit_indices: &[DepositIdx],
-) -> Vec<(DepositIdx, DepositInfo)> {
+) -> Vec<RpcDepositInfo> {
     info!(
         deposit_count = deposit_indices.len(),
         "fetching deposit details"
@@ -356,57 +407,13 @@ async fn get_deposit_infos(
             }
         };
 
-        deposit_infos.push((dep_info.deposit_idx, DepositInfo::from(&dep_info)));
+        deposit_infos.push(dep_info);
     }
 
     if deposit_infos.is_empty() {
         warn!("no deposit infos found");
     }
     deposit_infos
-}
-
-async fn get_deposit_info_updates(
-    esplora_client: &EsploraClient,
-    chain_tip_height: L1Height,
-    deposit_infos: Vec<(DepositIdx, DepositInfo)>,
-) -> Vec<DepositInfoUpdate> {
-    let mut updates = Vec::new();
-
-    for (deposit_idx, deposit_info) in deposit_infos {
-        let check_txid = match deposit_info.status {
-            DepositStatus::InProgress => {
-                updates.push(DepositInfoUpdate {
-                    deposit_idx,
-                    info: deposit_info,
-                    confirmations: None,
-                });
-                continue;
-            }
-            DepositStatus::Failed => deposit_info.deposit_request_txid,
-            DepositStatus::Complete => deposit_info
-                .deposit_txid
-                .unwrap_or(deposit_info.deposit_request_txid),
-        };
-
-        let current_confirmations = match esplora_client
-            .get_tx_confirmations(check_txid, chain_tip_height)
-            .await
-        {
-            Ok(confirmations) => Some(confirmations),
-            Err(error) => {
-                warn!(deposit_idx, %check_txid, %error, "failed to fetch deposit confirmations");
-                // Keep the observed status, but replace the previous count with unknown.
-                None
-            }
-        };
-        updates.push(DepositInfoUpdate {
-            deposit_idx,
-            info: deposit_info,
-            confirmations: current_confirmations,
-        });
-    }
-
-    updates
 }
 
 /// Fetch reimbursement cache updates for paired deposits.
@@ -474,8 +481,8 @@ fn terminal_reimbursement_txid(info: &ReimbursementInfo) -> Option<Txid> {
 }
 
 /// Return latest bridge status extracted from cache.
-pub async fn get_bridge_status(
-    context: Arc<BridgeMonitoringContext>,
+pub async fn get_bridge_status<B>(
+    context: Arc<BridgeMonitoringContext<B>>,
 ) -> std::result::Result<Json<BridgeStatus>, StatusCode> {
     let initial_status_wait_timeout = context.initial_status_wait_timeout();
     if timeout(
@@ -488,7 +495,12 @@ pub async fn get_bridge_status(
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
 
-    Ok(Json(context.bridge_status().await))
+    let generation = context.status_generation();
+    let status = context.bridge_status().await;
+    if generation.is_none() || context.status_generation() != generation {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(Json(status))
 }
 
 #[cfg(test)]
@@ -521,7 +533,7 @@ mod tests {
 
     use crate::{
         test_utils::{make_deposit_info, make_reimbursement_info, BridgeStatusFixture},
-        types::{ChallengeStep, WithdrawalStatus},
+        types::{ChallengeStep, DepositStatus, WithdrawalStatus},
     };
 
     const TEST_CHAIN_TIP_HEIGHT: L1Height = 100;
@@ -575,6 +587,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pairing_waits_for_an_indexed_withdrawal_before_polling_deposits() {
+        let server = make_monitoring_server(
+            vec![
+                json!({"result": 1}),
+                json!({"result": [0]}),
+                json!({"result": 1}),
+                json!({"result": [0]}),
+            ],
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        let fixture = make_monitoring_fixture(&server);
+        let observed = make_deposit_info(DepositStatus::InProgress);
+        fixture.seed_deposits(&[observed]).await;
+        // No withdrawal is indexed, so this deposit remains in the pairing window.
+        refresh_bridge_status(fixture.context()).await;
+        refresh_bridge_status(fixture.context()).await;
+        assert_eq!(
+            server
+                .methods()
+                .iter()
+                .filter(|method| *method == "stratabridge_depositInfo")
+                .count(),
+            0
+        );
+        assert!(matches!(
+            fixture.bridge_status().await.deposits[0].status,
+            DepositStatus::InProgress
+        ));
+        assert_eq!(
+            fixture.state().withdrawal_pairing_cursor().await,
+            WithdrawalPairingCursor::default()
+        );
+    }
+
+    #[tokio::test]
     async fn operator_failure_reports_offline_and_continues_refresh() {
         let server = make_monitoring_server(
             vec![
@@ -595,8 +643,7 @@ mod tests {
             status.operators[0].status,
             RpcOperatorStatus::Offline
         ));
-        assert_eq!(status.deposits.len(), 1);
-        assert!(matches!(status.deposits[0].status, DepositStatus::Complete));
+        assert!(status.deposits.is_empty());
     }
 
     // Verifies that RPC failures leave the dashboard's previously known statuses visible.
@@ -621,7 +668,7 @@ mod tests {
         // at one confirmation, and a reimbursement whose claim is in progress.
         fixture.index_withdrawal_event(1);
         let deposit = make_deposit_info(DepositStatus::Complete);
-        fixture.apply_deposit_update(0, deposit, Some(1)).await;
+        fixture.seed_deposits(&[deposit]).await;
         let previous_withdrawal = fixture.seed_completed_withdrawal(1).await;
         fixture
             .apply_reimbursement_update(0, previous_reimbursement, None)
@@ -724,7 +771,6 @@ mod tests {
             vec![
                 json!({"result": 1}),
                 json!({"result": [0]}),
-                make_completed_deposit_reply(),
                 withdrawal,
                 reimbursement,
             ],
@@ -738,7 +784,7 @@ mod tests {
         let fixture = make_monitoring_fixture(&server);
         fixture.index_withdrawal_event(1);
         let deposit = make_deposit_info(DepositStatus::Complete);
-        fixture.apply_deposit_update(0, deposit, Some(1)).await;
+        fixture.seed_deposits(&[deposit]).await;
         fixture.seed_completed_withdrawal(1).await;
         fixture
             .apply_reimbursement_update(0, previous_reimbursement, None)
@@ -746,10 +792,11 @@ mod tests {
         let cursors = fixture.snapshot().cursors;
 
         // Successful completion answers with failed confirmations replace the old counts with
-        // unknown. Terminal rows are hidden, but remain eligible for the next poll.
+        // unknown. Terminal withdrawal and reimbursement rows are hidden, but remain eligible for
+        // the next poll; the separately derived deposit rows are unchanged.
         refresh_bridge_status(fixture.context()).await;
         let status = fixture.bridge_status().await;
-        assert!(status.deposits.is_empty());
+        assert_eq!(status.deposits.len(), 1);
         assert!(status.withdrawals.is_empty());
         assert!(status.reimbursements.is_empty());
         let snapshot = fixture.snapshot();
@@ -763,10 +810,6 @@ mod tests {
             snapshot.withdrawals[0].1.status,
             WithdrawalStatus::Complete
         ));
-        assert_eq!(
-            fixture.state().select_deposit_info_candidates(&[0]).await,
-            vec![0]
-        );
         assert_eq!(
             fixture.state().select_withdrawal_status_candidates().await,
             vec![WithdrawalPairing::new(0, 0)]
@@ -797,7 +840,6 @@ mod tests {
                 reimbursement_reply.clone(),
                 json!({"result": 1}),
                 json!({"result": [0]}),
-                make_completed_deposit_reply(),
                 withdrawal_reply,
                 reimbursement_reply,
             ],
@@ -808,7 +850,7 @@ mod tests {
         fixture.index_withdrawal_event(1);
         pair_completed_deposits(&fixture, &[0]).await;
         let deposit = make_deposit_info(DepositStatus::Complete);
-        fixture.apply_deposit_update(0, deposit, Some(1)).await;
+        fixture.seed_deposits(&[deposit]).await;
         let pairing_cursor = fixture.state().withdrawal_pairing_cursor().await;
 
         // Discovery fails, but the already paired withdrawal can complete and expose its claim.
@@ -857,16 +899,15 @@ mod tests {
             recovered.withdrawals[0].fulfillment_txid,
             Some(fulfillment_txid)
         );
-        assert!(server
+        assert!(!server
             .methods()
             .iter()
             .any(|method| method == "stratabridge_depositInfo"));
     }
 
     #[tokio::test]
-    async fn tip_failure_preserves_rows_and_allows_pairing() {
+    async fn tip_failure_preserves_rows_and_does_not_pair_without_l1_evidence() {
         let fail_tip = Arc::new(AtomicBool::new(true));
-        let fulfillment_txid = Txid::from_byte_array([3; 32]);
         let server = make_monitoring_server(
             vec![
                 json!({"result": 1}),
@@ -875,8 +916,6 @@ mod tests {
                 json!({"result": 1}),
                 json!({"result": [0]}),
                 make_completed_deposit_reply(),
-                json!({"result": RpcWithdrawalStatus::Complete { fulfillment_txid }}),
-                json!({"result": null}),
             ],
             Arc::clone(&fail_tip),
         )
@@ -884,10 +923,10 @@ mod tests {
         let fixture = make_monitoring_fixture(&server);
         fixture.index_withdrawal_event(1);
         let deposit = make_deposit_info(DepositStatus::Complete);
-        fixture.apply_deposit_update(0, deposit, Some(1)).await;
+        fixture.seed_deposits(&[deposit]).await;
         let before = fixture.snapshot();
 
-        // The tip is unavailable: keep cached confirmations, but pair from bridge/indexed data.
+        // Without L1 evidence, a bridge completion cannot advance the pairing cursor.
         refresh_bridge_status(fixture.context()).await;
         let status = fixture.bridge_status().await;
         assert_eq!(status.deposits.len(), 1);
@@ -897,13 +936,10 @@ mod tests {
         );
         assert_eq!(status.deposits[0].deposit_txid, deposit.deposit_txid);
         assert!(matches!(status.deposits[0].status, DepositStatus::Complete));
-        assert_eq!(
-            fixture.snapshot().withdrawal_pairings,
-            vec![WithdrawalPairing::new(0, 0)]
-        );
+        assert!(fixture.snapshot().withdrawal_pairings.is_empty());
         assert_eq!(
             fixture.state().withdrawal_pairing_cursor().await,
-            WithdrawalPairingCursor::new(1, 1)
+            WithdrawalPairingCursor::new(0, 0)
         );
         assert_eq!(
             fixture.snapshot().cursors.withdrawal_status,
@@ -925,18 +961,30 @@ mod tests {
             .iter()
             .any(|method| method == "stratabridge_reimbursementStatus"));
 
-        // Once the tip recovers, the existing pairing is used to fetch fulfillment.
+        // Recovery of the status endpoint alone is still insufficient without an observed DT.
         fail_tip.store(false, Ordering::Relaxed);
         refresh_bridge_status(fixture.context()).await;
-        let status = fixture.bridge_status().await;
-        assert_eq!(status.withdrawals.len(), 1);
+        assert!(fixture.snapshot().withdrawal_pairings.is_empty());
+        assert!(fixture.bridge_status().await.withdrawals.is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_pairing_index_is_reported_without_advancing() {
+        let server = make_monitoring_server(
+            vec![json!({"result": 1}), json!({"result": [352, 353]})],
+            Arc::new(AtomicBool::new(true)),
+        )
+        .await;
+        let fixture = make_monitoring_fixture(&server);
+        fixture.index_withdrawal_event(1);
         assert_eq!(
-            status.withdrawals[0].fulfillment_txid,
-            Some(fulfillment_txid)
+            refresh_bridge_status(fixture.context()).await,
+            Some((0, 352))
         );
+        assert!(fixture.snapshot().withdrawal_pairings.is_empty());
         assert_eq!(
-            fixture.snapshot().withdrawal_pairings,
-            vec![WithdrawalPairing::new(0, 0)]
+            fixture.state().withdrawal_pairing_cursor().await,
+            WithdrawalPairingCursor::default()
         );
     }
 
@@ -954,20 +1002,11 @@ mod tests {
         let config = make_monitoring_config(&server).with_withdrawal_pairing_batch_size(1);
         let fixture = BridgeStatusFixture::with_config(config);
 
-        // An unfinished deposit keeps both indices eligible for status refresh,
-        // while the pairing batch only needs the first deposit.
+        // The pairing batch only needs the first deposit.
         fixture.index_withdrawal_event(1);
         fixture
-            .apply_deposit_update(0, make_deposit_info(DepositStatus::InProgress), None)
+            .seed_deposits(&[make_deposit_info(DepositStatus::InProgress)])
             .await;
-        assert_eq!(
-            fixture
-                .state()
-                .select_deposit_info_candidates(&[0, 1])
-                .await,
-            vec![0, 1]
-        );
-
         // Without a tip, fetch only the pairing batch and preserve cached status.
         refresh_bridge_status(fixture.context()).await;
         assert_eq!(
@@ -978,10 +1017,7 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(
-            fixture.snapshot().withdrawal_pairings,
-            vec![WithdrawalPairing::new(0, 0)]
-        );
+        assert!(fixture.snapshot().withdrawal_pairings.is_empty());
         let status = fixture.bridge_status().await;
         assert_eq!(status.deposits.len(), 1);
         assert!(matches!(
@@ -1192,7 +1228,7 @@ mod tests {
             .await;
             let fixture = make_monitoring_fixture(&server);
             let deposit = make_deposit_info(DepositStatus::Complete);
-            fixture.apply_deposit_update(0, deposit, Some(1)).await;
+            fixture.seed_deposits(&[deposit]).await;
 
             // Run the real loop: its first status poll must release HTTP waiters even when inputs fail.
             let manager = TaskManager::new(Handle::current());
@@ -1203,7 +1239,7 @@ mod tests {
                 .spawn_critical_async_with_shutdown(
                     "bridge-monitoring",
                     move |shutdown| async move {
-                        let result = bridge_monitoring_task(context, shutdown).await;
+                        let result = run_bridge_monitoring(context, shutdown).await;
                         let _ = finished_tx.send(());
                         result
                     },
@@ -1267,7 +1303,7 @@ mod tests {
     async fn bridge_status_is_served_after_first_poll() {
         let fixture = BridgeStatusFixture::default();
         let info = make_deposit_info(DepositStatus::Complete);
-        fixture.apply_deposit_update(0, info, Some(1)).await;
+        fixture.seed_deposits(&[info]).await;
         fixture.context().mark_initial_status_poll_completed();
 
         let status = get_bridge_status(Arc::clone(fixture.context()))
@@ -1289,11 +1325,11 @@ mod tests {
         let mut request = std::pin::pin!(get_bridge_status(Arc::clone(fixture.context())));
         assert!(
             std::future::poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx).is_pending())).await,
-            "request must wait for the first status poll to complete"
+            "request must wait for the first status poll and deposit rows"
         );
 
         let info = make_deposit_info(DepositStatus::Complete);
-        fixture.apply_deposit_update(0, info, Some(1)).await;
+        fixture.seed_deposits(&[info]).await;
         fixture.context().mark_initial_status_poll_completed();
 
         let status = request.await.expect("bridge status").0;

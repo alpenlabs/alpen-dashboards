@@ -1,6 +1,7 @@
 //! Shared constants, config, row factories and monitoring fixture for bridge tests.
 
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -9,7 +10,7 @@ use std::{
 use bitcoin::{hashes::Hash, Txid};
 pub(crate) use status_config::test_utils::TEST_MAX_CONFIRMATIONS;
 use status_config::{
-    test_utils::{make_bridge_config, LOCAL_ESPLORA_URL},
+    test_utils::{make_bitcoin_observer_config, make_bridge_config, LOCAL_ESPLORA_URL},
     BridgeMonitoringConfig,
 };
 use strata_bridge_primitives::types::DepositIdx;
@@ -18,14 +19,17 @@ use strata_retry::RetryConfig;
 use crate::{
     context::BridgeMonitoringContext,
     db::{
+        bitcoin_observer::mock::MockBitcoinObserverDb,
         status::mock::MockBridgeStatusDb,
         traits::{BridgeStatusDb, WithdrawalIndexerDb},
         types::{BridgeStatusDbSnapshot, DbWithdrawalRequestRow},
         withdrawal_index::{mock::MockWithdrawalIndexerDb, test_utils::make_withdrawal_request},
     },
-    state::{
-        BridgeMonitoringState, DepositInfoUpdate, ReimbursementInfoUpdate, WithdrawalInfoUpdate,
+    l1::{
+        deposits::deposit_request_outpoint,
+        test_utils::{make_bitcoin_params, make_observer_bridge, MockBitcoinSource},
     },
+    state::{BridgeMonitoringState, ReimbursementInfoUpdate, WithdrawalInfoUpdate},
     types::{
         BridgeStatus, ChallengeStep, DepositInfo, DepositStatus, ReimbursementInfo,
         ReimbursementStatus, WithdrawalInfo, WithdrawalPairing, WithdrawalSeq, WithdrawalStatus,
@@ -33,9 +37,27 @@ use crate::{
     withdrawal_indexer::TASK_NAME,
 };
 
+/// Monitoring context over a mock Bitcoin source and mock observer storage.
+pub(crate) fn make_bridge_context(
+    config: BridgeMonitoringConfig,
+    withdrawal_index_db: impl WithdrawalIndexerDb,
+    status_db: impl BridgeStatusDb,
+) -> BridgeMonitoringContext<MockBitcoinSource> {
+    BridgeMonitoringContext::new(
+        config,
+        make_bitcoin_observer_config(),
+        Arc::new(make_bitcoin_params(&[(&make_observer_bridge(), 1)])),
+        Arc::new(MockBitcoinSource::default()),
+        Arc::new(MockBitcoinObserverDb::default()),
+        Arc::new(status_db),
+        Arc::new(withdrawal_index_db),
+    )
+    .expect("create bridge monitoring context")
+}
+
 /// Monitoring context over mock databases, with setup through production transitions.
-pub(crate) struct BridgeStatusFixture {
-    context: Arc<BridgeMonitoringContext>,
+pub(crate) struct BridgeStatusFixture<B = MockBitcoinSource> {
+    context: Arc<BridgeMonitoringContext<B>>,
 }
 
 impl Default for BridgeStatusFixture {
@@ -61,39 +83,12 @@ impl BridgeStatusFixture {
         )
     }
 
-    fn with_dbs(
+    pub(crate) fn with_dbs(
         config: BridgeMonitoringConfig,
         withdrawal_index_db: impl WithdrawalIndexerDb,
         status_db: impl BridgeStatusDb,
     ) -> Self {
-        Self {
-            context: Arc::new(
-                BridgeMonitoringContext::new(
-                    config,
-                    Arc::new(withdrawal_index_db),
-                    Arc::new(status_db),
-                )
-                .expect("create bridge monitoring context"),
-            ),
-        }
-    }
-
-    pub(crate) fn context(&self) -> &Arc<BridgeMonitoringContext> {
-        &self.context
-    }
-
-    pub(crate) fn state(&self) -> &BridgeMonitoringState {
-        self.context.state()
-    }
-
-    pub(crate) fn status_db(&self) -> &dyn BridgeStatusDb {
-        self.context.status_db()
-    }
-
-    pub(crate) fn snapshot(&self) -> BridgeStatusDbSnapshot {
-        self.status_db()
-            .get_status_snapshot()
-            .expect("load status snapshot")
+        Self::from_context(make_bridge_context(config, withdrawal_index_db, status_db))
     }
 
     /// Rebuilds the context from a copy of both databases' persisted records.
@@ -111,6 +106,32 @@ impl BridgeStatusFixture {
             MockBridgeStatusDb::from_snapshot(self.snapshot()),
         );
     }
+}
+
+impl<B> BridgeStatusFixture<B> {
+    pub(crate) fn from_context(context: BridgeMonitoringContext<B>) -> Self {
+        Self {
+            context: Arc::new(context),
+        }
+    }
+
+    pub(crate) fn context(&self) -> &Arc<BridgeMonitoringContext<B>> {
+        &self.context
+    }
+
+    pub(crate) fn state(&self) -> &BridgeMonitoringState {
+        self.context.state()
+    }
+
+    pub(crate) fn status_db(&self) -> &dyn BridgeStatusDb {
+        self.context.status_db()
+    }
+
+    pub(crate) fn snapshot(&self) -> BridgeStatusDbSnapshot {
+        self.status_db()
+            .get_status_snapshot()
+            .expect("load status snapshot")
+    }
 
     /// Bridge status at the configured confirmation cutoff.
     pub(crate) async fn bridge_status(&self) -> BridgeStatus {
@@ -124,24 +145,19 @@ impl BridgeStatusFixture {
             .expect("index withdrawal event");
     }
 
-    pub(crate) async fn apply_deposit_update(
-        &self,
-        deposit_idx: DepositIdx,
-        info: DepositInfo,
-        confirmations: Option<u64>,
-    ) {
-        self.state()
-            .apply_deposit_info_updates(
-                self.status_db(),
-                vec![DepositInfoUpdate {
-                    deposit_idx,
-                    info,
-                    confirmations,
-                }],
-                self.context.config().max_tx_confirmations(),
-            )
-            .await
-            .expect("apply deposit update");
+    /// Publishes deposit rows as the deposit-status task would, independently of bridge polling.
+    pub(crate) async fn seed_deposits(&self, deposits: &[DepositInfo]) {
+        let deposits = deposits
+            .iter()
+            .map(|deposit| {
+                (
+                    deposit_request_outpoint(deposit.deposit_request_txid),
+                    *deposit,
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        self.state().replace_deposits(deposits).await;
+        self.context.mark_initial_deposits_published();
     }
 
     pub(crate) async fn apply_withdrawal_update(

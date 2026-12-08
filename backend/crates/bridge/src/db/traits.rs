@@ -10,7 +10,7 @@ use crate::{
             DbWithdrawalRequest, DbWithdrawalRequestRow,
         },
     },
-    l1::observations::{BlockObservations, ObservedDeposit},
+    l1::observations::{BlockObservations, ObservedDeposit, ObservedDepositSpend},
     types::{
         ReimbursementStatusCursor, WithdrawalInfo, WithdrawalPairing, WithdrawalPairingCursor,
         WithdrawalStatusCursor,
@@ -86,8 +86,6 @@ pub trait BridgeStatusDb: Send + Sync + 'static {
 /// Does not validate chain progression and assumes writes are issued sequentially.
 /// Reading deposit rows is not atomic with reading observer state; each deposit-row
 /// write stores the supplied observer state in the same transaction.
-// Only tests use this storage until the Bitcoin observer writes to it.
-#[cfg_attr(not(test), allow(dead_code))]
 pub trait BitcoinObserverDb: Send + Sync + 'static {
     /// Returns the stored scan metadata, tip and revision.
     fn get_observer_state(&self) -> DbResult<Option<BitcoinObserverState>>;
@@ -98,8 +96,16 @@ pub trait BitcoinObserverDb: Send + Sync + 'static {
     /// Returns a deposit row by its request outpoint.
     fn get_deposit(&self, outpoint: OutPoint) -> DbResult<Option<ObservedDeposit>>;
 
+    /// Returns finalized spend evidence retained after its display row was retired.
+    fn get_archived_spend(&self, outpoint: OutPoint) -> DbResult<Option<ObservedDepositSpend>>;
+
     /// Returns all stored deposit rows in unspecified order.
     fn get_deposits(&self) -> DbResult<Vec<ObservedDeposit>>;
+
+    /// Atomically deletes the given deposit rows and stores state.
+    ///
+    /// A missing row returns an error and leaves all records unchanged.
+    fn del_deposits(&self, outpoints: &[OutPoint], state: &BitcoinObserverState) -> DbResult<()>;
 
     /// Returns the observations stored at a Bitcoin block height.
     fn get_block_observations(&self, height: L1Height) -> DbResult<Option<BlockObservations>>;

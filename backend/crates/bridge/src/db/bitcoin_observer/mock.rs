@@ -14,13 +14,14 @@ use crate::{
         traits::BitcoinObserverDb,
         types::BitcoinObserverState,
     },
-    l1::observations::{BlockObservations, ObservedDeposit},
+    l1::observations::{BlockObservations, ObservedDeposit, ObservedDepositSpend},
 };
 
 #[derive(Debug, Default)]
 struct BitcoinObserverStore {
     state: Option<BitcoinObserverState>,
     rows: BTreeMap<OutPoint, ObservedDeposit>,
+    archived_spends: BTreeMap<OutPoint, ObservedDepositSpend>,
     observations: BTreeMap<L1Height, BlockObservations>,
 }
 
@@ -74,6 +75,34 @@ impl BitcoinObserverDb for MockBitcoinObserverDb {
             .values()
             .cloned()
             .collect())
+    }
+
+    fn get_archived_spend(&self, outpoint: OutPoint) -> DbResult<Option<ObservedDepositSpend>> {
+        Ok(self
+            .store
+            .read()
+            .expect("mock store")
+            .archived_spends
+            .get(&outpoint)
+            .cloned())
+    }
+
+    fn del_deposits(&self, outpoints: &[OutPoint], state: &BitcoinObserverState) -> DbResult<()> {
+        let mut store = self.store.write().expect("mock store");
+        // Validate every row before deleting any, so a rejection leaves the store unchanged.
+        if let Some(missing) = outpoints
+            .iter()
+            .find(|outpoint| !store.rows.contains_key(outpoint))
+        {
+            return Err(BitcoinObserverConsistencyError::MissingRequest(*missing).into());
+        }
+        for outpoint in outpoints {
+            if let Some(spend) = store.rows.remove(outpoint).and_then(|row| row.spend) {
+                store.archived_spends.insert(*outpoint, spend);
+            }
+        }
+        store.state = Some(state.clone());
+        Ok(())
     }
 
     fn get_block_observations(&self, height: L1Height) -> DbResult<Option<BlockObservations>> {

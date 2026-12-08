@@ -15,7 +15,7 @@ const RPC_IN_WARMUP: i32 = -28;
 
 /// Failure to construct a Bitcoin RPC client.
 #[derive(Debug, Error)]
-pub(crate) enum BitcoinRpcInitError {
+pub enum BitcoinRpcInitError {
     #[error("invalid Bitcoin RPC endpoint; expected HTTP(S) without embedded credentials")]
     Endpoint,
 
@@ -64,14 +64,14 @@ pub(crate) trait BitcoinSource: Send + Sync {
 
 /// Bitcoin Core client with configured request timeouts and bounded retries.
 #[derive(Debug)]
-pub(crate) struct BitcoinRpcClient {
+pub struct BitcoinRpcClient {
     client: Client,
     retry: RetryConfig,
 }
 
 impl BitcoinRpcClient {
     /// Creates a client using the configured endpoint and credentials without contacting the node.
-    pub(crate) fn new(config: &BitcoinConfig) -> Result<Self, BitcoinRpcInitError> {
+    pub fn new(config: &BitcoinConfig) -> Result<Self, BitcoinRpcInitError> {
         let url = Url::parse(config.rpc_url()).map_err(|_| BitcoinRpcInitError::Endpoint)?;
         if !matches!(url.scheme(), "http" | "https")
             || url.host_str().is_none()

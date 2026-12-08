@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use bitcoin::OutPoint;
 use strata_bridge_primitives::types::DepositIdx;
 use tokio::sync::RwLock;
 use tracing::warn;
@@ -17,17 +18,6 @@ use super::{
         WithdrawalPairingCursor, WithdrawalSeq, WithdrawalStatus, WithdrawalStatusCursor,
     },
 };
-
-/// Deposit status update collected during one monitoring tick.
-///
-/// The update carries the cache key separately because [`DepositInfo`] is the
-/// dashboard row value and does not include its bridge deposit index.
-#[derive(Debug)]
-pub(crate) struct DepositInfoUpdate {
-    pub(crate) deposit_idx: DepositIdx,
-    pub(crate) info: DepositInfo,
-    pub(crate) confirmations: Option<u64>,
-}
 
 /// Withdrawal status update collected during one monitoring tick.
 #[derive(Debug)]
@@ -64,56 +54,9 @@ impl BridgeMonitoringState {
         }
     }
 
-    pub(crate) async fn select_deposit_info_candidates(
-        &self,
-        deposit_indices: &[DepositIdx],
-    ) -> Vec<DepositIdx> {
-        let cache = self.cache.read().await;
-        let deposit_info_cursor = cache.deposit_info_cursor();
-        deposit_indices
-            .iter()
-            .copied()
-            .filter(|deposit_idx| *deposit_idx >= deposit_info_cursor)
-            .collect()
-    }
-
-    pub(crate) async fn apply_deposit_info_updates(
-        &self,
-        status_db: &(impl BridgeStatusDb + ?Sized),
-        updates: Vec<DepositInfoUpdate>,
-        max_confirmations: u64,
-    ) -> DbResult<()> {
-        let mut cache_updates = Vec::new();
-        let mut terminal_deposit_indices_to_purge = Vec::new();
-
-        for update in updates {
-            match update.info.status {
-                DepositStatus::InProgress => {
-                    cache_updates.push((update.deposit_idx, update.info, None));
-                }
-                DepositStatus::Failed | DepositStatus::Complete => {
-                    if has_reached_confirmation_cutoff(update.confirmations, max_confirmations) {
-                        terminal_deposit_indices_to_purge.push(update.deposit_idx);
-                    } else {
-                        cache_updates.push((update.deposit_idx, update.info, update.confirmations));
-                    }
-                }
-            }
-        }
-
-        let current_cursor = {
-            let cache = self.cache.read().await;
-            cache.deposit_info_cursor()
-        };
-        let next_cursor =
-            next_deposit_info_cursor(current_cursor, &terminal_deposit_indices_to_purge);
-        status_db.put_deposit_info_cursor(next_cursor)?;
-
-        let mut cache = self.cache.write().await;
-        cache.apply_deposit_updates(cache_updates);
-        cache.purge_deposits(terminal_deposit_indices_to_purge);
-        cache.set_deposit_info_cursor(next_cursor);
-        Ok(())
+    /// Atomically publish one observer snapshot.
+    pub(crate) async fn replace_deposits(&self, deposits: BTreeMap<OutPoint, DepositInfo>) {
+        self.cache.write().await.replace_deposits(deposits);
     }
 
     pub(crate) async fn withdrawal_pairing_cursor(&self) -> WithdrawalPairingCursor {
@@ -338,15 +281,7 @@ impl BridgeMonitoringState {
 
         BridgeStatus {
             operators: cache.get_operators(),
-            deposits: cache
-                // Omit terminal rows whose confirmations reached `max_confirmations` or are unknown.
-                .filter_deposits(|_, info, confirmations| {
-                    !matches!(info.status, DepositStatus::Complete | DepositStatus::Failed)
-                        || is_below_confirmation_cutoff(confirmations, max_confirmations)
-                })
-                .into_iter()
-                .map(|(_, info)| info)
-                .collect(),
+            deposits: cache.deposits(),
             withdrawals: cache
                 // Complete withdrawals may be retained as reimbursement handoff state; omit
                 // them from this response at `max_confirmations` or when confirmations are unknown.
@@ -384,30 +319,6 @@ fn has_reached_confirmation_cutoff(confirmations: Option<u64>, max_confirmations
     confirmations.is_some_and(|confirmations| confirmations >= max_confirmations)
 }
 
-fn next_deposit_info_cursor(
-    current_cursor: DepositIdx,
-    terminal_deposit_indices_to_purge: &[DepositIdx],
-) -> DepositIdx {
-    let terminal_deposit_indices_to_purge = terminal_deposit_indices_to_purge
-        .iter()
-        .copied()
-        .collect::<BTreeSet<_>>();
-    let mut next_cursor = current_cursor;
-
-    while terminal_deposit_indices_to_purge.contains(&next_cursor) {
-        let Some(next) = next_cursor.checked_add(1) else {
-            break;
-        };
-        next_cursor = next;
-    }
-
-    next_cursor
-}
-
-/// Returns the first paired index from `current_cursor` whose fulfillment has not reached
-/// `max_tx_confirmations`, capped at `pairing_frontier` since later indices are not paired yet.
-///
-/// Snapshot restore relies on this cursor never passing an unconfirmed fulfillment.
 fn next_withdrawal_status_cursor(
     current_cursor: WithdrawalStatusCursor,
     pairing_frontier: DepositIdx,
@@ -487,7 +398,7 @@ fn plan_withdrawal_pairings(
                     next_withdrawal_seq,
                 };
             }
-            Some(DepositStatus::Failed) => {
+            Some(DepositStatus::Reclaimable) => {
                 let Some(next_deposit_idx) = next_cursor.next_deposit_idx.checked_add(1) else {
                     break;
                 };
@@ -639,14 +550,6 @@ mod tests {
     }
 
     #[test]
-    fn deposit_info_cursor_advances_over_contiguous_purged_deposits() {
-        // Only contiguous terminal deposits advance this cursor; a gap must block it.
-        assert_eq!(next_deposit_info_cursor(0, &[0, 1, 3]), 2);
-        assert_eq!(next_deposit_info_cursor(2, &[3, 4]), 2);
-        assert_eq!(next_deposit_info_cursor(2, &[2, 3, 4]), 5);
-    }
-
-    #[test]
     fn withdrawal_status_cursor_stops_at_first_unconfirmed_or_pairing_frontier() {
         let next = |pairing_frontier, cursor, unconfirmed: &BTreeSet<DepositIdx>| {
             next_withdrawal_status_cursor(
@@ -757,7 +660,7 @@ mod tests {
     fn withdrawal_pairing_planner_skips_failed_deposits() {
         // A failed deposit advances the deposit cursor without consuming a withdrawal request.
         let deposit_infos = make_deposit_infos(&[
-            (0, DepositStatus::Failed),
+            (0, DepositStatus::Reclaimable),
             (1, DepositStatus::Complete),
             (2, DepositStatus::Complete),
         ]);
@@ -862,13 +765,6 @@ mod tests {
             }
         );
         assert_eq!(
-            fixture
-                .state()
-                .select_deposit_info_candidates(&[0, 1, 2])
-                .await,
-            vec![2]
-        );
-        assert_eq!(
             fixture.state().select_withdrawal_status_candidates().await,
             Vec::<WithdrawalPairing>::new()
         );
@@ -954,10 +850,6 @@ mod tests {
         let withdrawal_info = make_withdrawal_info(1, WithdrawalStatus::Complete);
         fixture
             .apply_withdrawal_update(0, withdrawal_info, None)
-            .await;
-        // The same holds for terminal deposits.
-        fixture
-            .apply_deposit_update(1, make_deposit_info(DepositStatus::Complete), None)
             .await;
 
         let status = fixture.bridge_status().await;
@@ -1125,52 +1017,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deposit_updates_persist_cursor_only() {
-        // Drive deposit transitions; rows stay in memory while only the cursor is persisted.
-        let fixture = BridgeStatusFixture::default();
-        let in_progress = make_deposit_info(DepositStatus::InProgress);
-        let complete = make_deposit_info(DepositStatus::Complete);
-
-        fixture.apply_deposit_update(0, in_progress, None).await;
-
-        let snapshot = fixture.snapshot();
-        assert_eq!(snapshot.cursors.deposit_info, 0);
-        assert!(snapshot.withdrawals.is_empty());
-        let deposits = fixture.bridge_status().await.deposits;
-        assert_eq!(deposits.len(), 1);
-        assert!(matches!(deposits[0].status, DepositStatus::InProgress));
-
-        // Terminal deposits remain included below the cutoff and disappear at it.
-        for (confirmations, included) in [
-            (TEST_MAX_CONFIRMATIONS - 1, true),
-            (TEST_MAX_CONFIRMATIONS, false),
-        ] {
-            fixture
-                .apply_deposit_update(0, complete, Some(confirmations))
-                .await;
-            let deposits = fixture.bridge_status().await.deposits;
-            assert_eq!(deposits.len(), usize::from(included));
-            if included {
-                assert_eq!(
-                    deposits[0].deposit_request_txid,
-                    complete.deposit_request_txid
-                );
-            }
-        }
-
-        let snapshot = fixture.snapshot();
-        assert_eq!(snapshot.cursors.deposit_info, 1);
-        assert!(snapshot.withdrawals.is_empty());
-        assert_eq!(
-            fixture
-                .state()
-                .select_deposit_info_candidates(&[0, 1])
-                .await,
-            vec![1]
-        );
-    }
-
-    #[tokio::test]
     async fn withdrawal_pairings_persist_rows_and_cursor() {
         // Pair two complete deposits through the production transition.
         let fixture = BridgeStatusFixture::default();
@@ -1212,7 +1058,7 @@ mod tests {
     async fn withdrawal_pairings_persist_cursor_when_skipping_failed_deposits() {
         // Skip a failed deposit without consuming or persisting a withdrawal pairing.
         let fixture = BridgeStatusFixture::default();
-        let failed_deposit_infos = make_deposit_infos(&[(0, DepositStatus::Failed)]);
+        let failed_deposit_infos = make_deposit_infos(&[(0, DepositStatus::Reclaimable)]);
 
         let pairings = fixture
             .advance_withdrawal_pairings(&[0], &failed_deposit_infos, &[])

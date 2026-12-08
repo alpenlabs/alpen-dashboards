@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use bitcoin::OutPoint;
 use strata_bridge_primitives::types::DepositIdx;
 
 use super::{
@@ -51,8 +53,7 @@ pub(crate) struct WithdrawalPairingState {
 /// In-memory cache for bridge monitoring data
 #[derive(Debug, Default, Clone)]
 pub(crate) struct BridgeStatusCache {
-    deposits: HashMap<DepositIdx, CacheEntry<DepositInfo>>,
-    deposit_info_cursor: DepositIdx,
+    deposits: BTreeMap<OutPoint, DepositInfo>,
     withdrawal_pairing: WithdrawalPairingState,
     withdrawal_status_cursor: WithdrawalStatusCursor,
     withdrawals: HashMap<DepositIdx, CacheEntry<WithdrawalInfo>>,
@@ -76,19 +77,19 @@ impl BridgeStatusCache {
             &snapshot.withdrawal_pairings,
             snapshot.cursors.withdrawal_pairing,
         );
-        cache.set_deposit_info_cursor(snapshot.cursors.deposit_info);
         cache.set_withdrawal_status_cursor(snapshot.cursors.withdrawal_status);
         cache.set_reimbursement_status_cursor(snapshot.cursors.reimbursement_status);
 
         cache
     }
 
-    pub(crate) fn deposit_info_cursor(&self) -> DepositIdx {
-        self.deposit_info_cursor
+    pub(crate) fn deposits(&self) -> Vec<DepositInfo> {
+        self.deposits.values().copied().collect()
     }
 
-    pub(crate) fn set_deposit_info_cursor(&mut self, cursor: DepositIdx) {
-        self.deposit_info_cursor = cursor;
+    /// Replace all deposit rows; expiry is applied when the rows are derived.
+    pub(crate) fn replace_deposits(&mut self, deposits: BTreeMap<OutPoint, DepositInfo>) {
+        self.deposits = deposits;
     }
 
     pub(crate) fn withdrawal_pairing_cursor(&self) -> WithdrawalPairingCursor {
@@ -153,21 +154,6 @@ impl BridgeStatusCache {
         self.reimbursement_status_cursor = cursor;
     }
 
-    /// Update deposit cache entry
-    pub(crate) fn update_deposit(
-        &mut self,
-        deposit_idx: DepositIdx,
-        info: DepositInfo,
-        confirmations: Option<u64>,
-    ) {
-        if let Some(entry) = self.deposits.get_mut(&deposit_idx) {
-            entry.update(info, confirmations);
-        } else {
-            self.deposits
-                .insert(deposit_idx, CacheEntry::new(info, confirmations));
-        }
-    }
-
     /// Update withdrawal cache entry
     pub(crate) fn update_withdrawal(
         &mut self,
@@ -208,16 +194,6 @@ impl BridgeStatusCache {
         self.operators.clone()
     }
 
-    /// Batch update deposits
-    pub(crate) fn apply_deposit_updates(
-        &mut self,
-        updates: Vec<(DepositIdx, DepositInfo, Option<u64>)>,
-    ) {
-        for (deposit_idx, info, confirmations) in updates {
-            self.update_deposit(deposit_idx, info, confirmations);
-        }
-    }
-
     /// Batch update withdrawals
     pub(crate) fn apply_withdrawal_updates(
         &mut self,
@@ -236,18 +212,6 @@ impl BridgeStatusCache {
         for (deposit_idx, info, confirmations) in updates {
             self.update_reimbursement(deposit_idx, info, confirmations);
         }
-    }
-
-    /// Filter deposits based on deposit index, row value, and confirmations.
-    pub(crate) fn filter_deposits<F>(&self, filter: F) -> Vec<(DepositIdx, DepositInfo)>
-    where
-        F: Fn(DepositIdx, &DepositInfo, Option<u64>) -> bool,
-    {
-        self.deposits
-            .iter()
-            .filter(|(deposit_idx, entry)| filter(**deposit_idx, &entry.data, entry.confirmations))
-            .map(|(deposit_idx, entry)| (*deposit_idx, entry.data))
-            .collect()
     }
 
     /// Filter withdrawals based on deposit index, row value, and confirmations.
@@ -272,13 +236,6 @@ impl BridgeStatusCache {
             .filter(|(deposit_idx, entry)| filter(**deposit_idx, &entry.data, entry.confirmations))
             .map(|(deposit_idx, entry)| (*deposit_idx, entry.data))
             .collect()
-    }
-
-    /// Purge specific deposit entries
-    pub(crate) fn purge_deposits(&mut self, deposits_to_purge: Vec<DepositIdx>) {
-        for deposit_idx in deposits_to_purge {
-            self.deposits.remove(&deposit_idx);
-        }
     }
 
     /// Purge specific withdrawal entries
