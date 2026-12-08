@@ -175,7 +175,10 @@ impl BridgeStatusDb for BridgeStatusDbSled {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{
+        fs, thread,
+        time::{Duration, Instant},
+    };
 
     use bitcoin::{hashes::Hash, Txid};
     use strata_primitives::buf::Buf32;
@@ -319,6 +322,46 @@ mod tests {
         assert_pairing_range_delete_removes_only_rows_in_range(&MockBridgeStatusDb::default());
     }
 
+    // Sled wraps the OS error as ErrorKind::Other and includes its kind in the message.
+    fn is_temporarily_locked(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| {
+            matches!(cause.downcast_ref::<sled::Error>(), Some(sled::Error::Io(io)) if io.to_string().starts_with("could not acquire lock on ") && io.to_string().contains("kind: WouldBlock"))
+        })
+    }
+
+    // Sled can briefly retain its file lock while its background work shuts down.
+    // Retry only that transient condition; other database errors fail immediately.
+    fn reopen_after_unlock(path: &Path) -> anyhow::Result<BridgeStatusDbSled> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match BridgeStatusDbSled::open(path) {
+                Ok(db) => return Ok(db),
+                Err(error) => {
+                    if !is_temporarily_locked(&error) || Instant::now() >= deadline {
+                        return Err(error);
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reopen_waits_for_a_temporarily_held_sled_lock() {
+        let path = make_unique_db_path("bridge_status_db_lock");
+        let db = BridgeStatusDbSled::open(&path).expect("open db");
+        let error = BridgeStatusDbSled::open(&path).expect_err("lock is held");
+        assert!(is_temporarily_locked(&error));
+        let holder = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            drop(db);
+        });
+        let reopened = reopen_after_unlock(&path).expect("reopen after lock release");
+        holder.join().expect("lock holder");
+        drop(reopened);
+        fs::remove_dir_all(path).expect("remove test database");
+    }
+
     #[test]
     fn status_rows_persist_across_reopen() {
         let path = make_unique_db_path("bridge_status_db_reopen");
@@ -334,7 +377,7 @@ mod tests {
         }
 
         {
-            let db = BridgeStatusDbSled::open(&path).expect("reopen db");
+            let db = reopen_after_unlock(&path).expect("reopen db");
             let snapshot = db.get_status_snapshot().expect("snapshot");
             assert_eq!(snapshot.withdrawals.len(), 1);
             assert_eq!(snapshot.withdrawals[0].0, 7);
