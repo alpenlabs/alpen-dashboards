@@ -97,7 +97,62 @@ async fn fresh_observer_finds_late_deposit_without_bridge_response() {
 }
 
 #[tokio::test]
-async fn failed_bridge_answer_does_not_skip_a_late_canonical_dt() {
+async fn skipped_unspent_drt_does_not_block_later_withdrawal_pairing() {
+    let mut fixture = DepositStatusFixture::new();
+    let skipped = fixture.request(0);
+    let next = fixture.request(1);
+    let dt = fixture.bitcoin_observer.bridge.make_deposit(&next, 1);
+    fixture
+        .bitcoin_observer
+        .bitcoin_source
+        .append(vec![skipped.clone(), next.clone()]);
+    fixture.bitcoin_observer.bitcoin_source.append(vec![dt]);
+    fixture
+        .bitcoin_observer
+        .bitcoin_source
+        .append_empty(REORG_SAFE_DEPTH);
+    fixture.observe().await;
+    fixture.publish_deposits().await.unwrap();
+    let skipped_row = fixture
+        .rows()
+        .await
+        .into_iter()
+        .find(|row| row.deposit_request_txid == skipped.compute_txid())
+        .unwrap();
+    assert_status(&skipped_row, DepositStatus::InProgress);
+    let responses = [
+        RpcDepositInfo {
+            deposit_idx: 0,
+            deposit_request_txid: skipped.compute_txid(),
+            status: RpcDepositStatus::Failed {
+                reason: "Deposit cap reached".into(),
+            },
+        },
+        RpcDepositInfo {
+            deposit_idx: 1,
+            deposit_request_txid: next.compute_txid(),
+            status: RpcDepositStatus::InProgress,
+        },
+    ];
+    let infos =
+        crate::status::pairing_deposit_infos(fixture.bridge_monitoring.context(), &responses).await;
+    let pairings = fixture
+        .bridge_monitoring
+        .advance_withdrawal_pairings(&[0, 1], &infos, &[make_withdrawal_request_row(0, 1)])
+        .await;
+    assert_eq!(pairings, vec![crate::types::WithdrawalPairing::new(1, 0)]);
+    assert_eq!(
+        fixture
+            .bridge_monitoring
+            .state()
+            .withdrawal_pairing_cursor()
+            .await,
+        WithdrawalPairingCursor::new(2, 1)
+    );
+}
+
+#[tokio::test]
+async fn observed_dt_takes_precedence_over_failed_bridge_answer() {
     let mut fixture = DepositStatusFixture::new();
     let request = fixture.request(0);
     fixture
@@ -109,12 +164,12 @@ async fn failed_bridge_answer_does_not_skip_a_late_canonical_dt() {
         deposit_idx: TEST_DEPOSIT_INDEX,
         deposit_request_txid: request.compute_txid(),
         status: RpcDepositStatus::Failed {
-            reason: "temporary failure".into(),
+            reason: "failed".into(),
         },
     };
     assert_status(
         &fixture.pairing_info(&response).await,
-        DepositStatus::InProgress,
+        DepositStatus::Reclaimable,
     );
     let deposit = fixture
         .bitcoin_observer
@@ -157,7 +212,7 @@ async fn failed_bridge_answer_does_not_skip_a_late_canonical_dt() {
 }
 
 #[tokio::test]
-async fn failed_bridge_answer_only_skips_after_finalized_reclaim() {
+async fn unfailed_bridge_answer_only_skips_after_finalized_reclaim() {
     let mut fixture = DepositStatusFixture::new();
     let request = fixture.request(0);
     fixture
@@ -172,9 +227,7 @@ async fn failed_bridge_answer_only_skips_after_finalized_reclaim() {
     let response = RpcDepositInfo {
         deposit_idx: TEST_DEPOSIT_INDEX,
         deposit_request_txid: request.compute_txid(),
-        status: RpcDepositStatus::Failed {
-            reason: "failed".into(),
-        },
+        status: RpcDepositStatus::InProgress,
     };
     assert_status(
         &fixture.pairing_info(&response).await,
@@ -246,9 +299,7 @@ async fn pairing_cursor_waits_through_supported_reorg() {
     let response = RpcDepositInfo {
         deposit_idx: 0,
         deposit_request_txid: request.compute_txid(),
-        status: RpcDepositStatus::Failed {
-            reason: "temporary".into(),
-        },
+        status: RpcDepositStatus::InProgress,
     };
     let info = fixture.pairing_info(&response).await;
     let requests = [make_withdrawal_request_row(0, 1)];
