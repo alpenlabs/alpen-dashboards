@@ -4,7 +4,7 @@ use axum::Json;
 use bitcoin::Txid;
 use std::{collections::BTreeSet, sync::Arc};
 use strata_bridge_primitives::types::DepositIdx;
-use strata_bridge_rpc::types::{RpcDepositInfo, RpcOperatorStatus};
+use strata_bridge_rpc::types::{RpcDepositInfo, RpcDepositStatus, RpcOperatorStatus};
 use strata_btc_types::BlockHashExt;
 use strata_primitives::L1Height;
 use strata_tasks::ShutdownGuard;
@@ -191,8 +191,8 @@ async fn fetch_deposit_indices<B>(context: &BridgeMonitoringContext<B>) -> Optio
     }
 }
 
-/// Bridge answers provide request outpoints, but pairing decisions require canonical,
-/// sufficiently confirmed L1 spend evidence.
+/// Pair from canonical L1 spends, or skip an unspent request that the bridge has
+/// terminally failed. An observed spend always takes precedence over the RPC status.
 pub(crate) async fn pairing_deposit_infos<B: BitcoinSource>(
     context: &BridgeMonitoringContext<B>,
     responses: &[RpcDepositInfo],
@@ -222,10 +222,12 @@ pub(crate) async fn pairing_deposit_infos<B: BitcoinSource>(
         return infos;
     };
     let node = context.btc_client();
+    let mut caught_up = false;
     let canonical = match node.get_chain_info().await {
         Ok(chain)
             if chain.network == context.params().network() && chain.tip.height >= tip.height =>
         {
+            caught_up = chain.tip == tip;
             matches!(node.get_block_hash(tip.height).await, Ok(hash) if hash.to_l1_block_id() == tip.blkid)
         }
         _ => false,
@@ -236,7 +238,16 @@ pub(crate) async fn pairing_deposit_infos<B: BitcoinSource>(
     for (response, (_, info)) in responses.iter().zip(infos.iter_mut()) {
         let outpoint = deposit_request_outpoint(response.deposit_request_txid);
         let spend = match db.get_deposit(outpoint) {
-            Ok(Some(row)) => row.spend,
+            Ok(Some(row)) => {
+                if row.spend.is_none()
+                    && caught_up
+                    && matches!(response.status, RpcDepositStatus::Failed { .. })
+                {
+                    // This status is used only by the pairing planner, not by the display.
+                    info.status = DepositStatus::Reclaimable;
+                }
+                row.spend
+            }
             Ok(None) => match db.get_archived_spend(outpoint) {
                 Ok(spend) => spend,
                 Err(_) => continue,
