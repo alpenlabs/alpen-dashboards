@@ -12,7 +12,10 @@ of `/api/status`.
 
 Configure `params_path` to point to the bridge parameters used by the deployment.
 The Bitcoin RPC node must serve the full block history from the bridge's configured
-genesis height. On a new database the observer scans that history before the bridge
+genesis height and have a fully synced transaction index (`txindex=1`) for
+withdrawal and reimbursement confirmation lookups. A missing or unsynced index
+prevents those lookups from treating unknown transactions as absent.
+On a new database the observer scans that history before the bridge
 status endpoint becomes ready, so initial startup can take time. Unspent requests
 remain in observer storage after their display window so later spends are recognized.
 Compact records of finalized spends are also retained for withdrawal pairing. Storage
@@ -48,7 +51,8 @@ Provide the bridge parameters for your deployment at `docker/bridge-params.toml`
 or set `BRIDGE_PARAMS_PATH` to the file's path on the host. The file is mounted
 read-only at the path expected by the bundled backend config. Supply appropriate
 Bitcoin and bridge RPC settings for your deployment as well; the bundled example
-contains placeholders and localhost addresses.
+contains placeholders and localhost addresses. The Bitcoin node also needs a fully
+synced transaction index (`txindex=1`).
 
 ```bash
 docker compose up --build

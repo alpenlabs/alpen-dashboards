@@ -12,7 +12,7 @@ use status_config::Config;
 use strata_tasks::TaskManager;
 use tokio::{net::TcpListener, runtime, sync::watch};
 use tower_http::cors::{Any, CorsLayer};
-use tracing::info;
+use tracing::{info, warn};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -31,6 +31,14 @@ fn main() -> Result<()> {
 
     let bitcoin_params = Arc::new(BitcoinParams::from_path(config.params_path())?);
 
+    let btc_client = Arc::new(BitcoinRpcClient::new(config.bitcoin())?);
+    match runtime.block_on(btc_client.transaction_index_status()) {
+        Ok(Some(true)) => info!("Bitcoin transaction index is synced"),
+        Ok(Some(false)) => warn!("Bitcoin transaction index is still syncing; withdrawal and reimbursement confirmations may be unavailable"),
+        Ok(None) => anyhow::bail!("Bitcoin transaction index is disabled; enable txindex=1 and wait for it to sync"),
+        Err(error) => warn!(%error, "could not check Bitcoin transaction index at startup; transaction lookups will retry"),
+    }
+
     let task_manager = TaskManager::new(runtime.handle().clone());
     let executor = task_manager.create_executor();
 
@@ -41,7 +49,7 @@ fn main() -> Result<()> {
         config.bridge().clone(),
         config.bitcoin_observer().clone(),
         bitcoin_params,
-        Arc::new(BitcoinRpcClient::new(config.bitcoin())?),
+        btc_client,
         Arc::new(BitcoinObserverDbSled::open(config.datadir())?),
         Arc::new(BridgeStatusDbSled::open(config.datadir())?),
         Arc::clone(&withdrawal_index_db),

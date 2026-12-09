@@ -8,7 +8,7 @@ use std::{
 
 use bitcoin::{hashes::Hash, OutPoint, Transaction, Txid};
 use status_config::{
-    test_utils::{make_bitcoin_observer_config, make_bridge_config, LOCAL_ESPLORA_URL},
+    test_utils::{make_bitcoin_observer_config, make_bridge_config},
     BridgeMonitoringConfig,
 };
 use strata_bridge_rpc::types::{RpcDepositInfo, RpcDepositStatus};
@@ -447,7 +447,7 @@ impl DepositStatusFixture {
 /// Bridge settings with the tests' deposit retention.
 fn make_deposit_status_config() -> BridgeMonitoringConfig {
     // Retries use a 1 ms backoff, distinguishable from the periodic refresh.
-    make_bridge_config(LOCAL_ESPLORA_URL, &[], Some(0)).with_deposit_max_tx_confirmations(RETENTION)
+    make_bridge_config(&[], Some(0)).with_deposit_max_tx_confirmations(RETENTION)
 }
 
 /// Monitoring context reading the given Bitcoin client and observer storage.
@@ -995,8 +995,7 @@ async fn task_processes_initial_watch_value() {
 #[test]
 fn maximum_retention_does_not_overflow() {
     let fixture = DepositStatusFixture::with_config(
-        make_bridge_config(LOCAL_ESPLORA_URL, &[], Some(0))
-            .with_deposit_max_tx_confirmations(u64::MAX),
+        make_bridge_config(&[], Some(0)).with_deposit_max_tx_confirmations(u64::MAX),
     );
     let row = fixture
         .deposit_info(u64::MAX, None)

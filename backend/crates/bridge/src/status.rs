@@ -6,7 +6,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use strata_bridge_primitives::types::DepositIdx;
 use strata_bridge_rpc::types::{RpcDepositInfo, RpcOperatorStatus};
 use strata_btc_types::BlockHashExt;
-use strata_primitives::L1Height;
+use strata_identifiers::L1BlockCommitment;
 use strata_tasks::ShutdownGuard;
 
 use super::{
@@ -14,8 +14,9 @@ use super::{
     context::BridgeMonitoringContext,
     l1::{
         deposits::{deposit_request_outpoint, DepositSpend},
-        esplora::EsploraClient,
-        rpc::{BitcoinRpcClient, BitcoinSource},
+        rpc::{
+            transaction_confirmations, BitcoinRpcClient, BitcoinSource, BitcoinTransactionSource,
+        },
     },
     state::ReimbursementInfoUpdate,
     types::{
@@ -43,7 +44,7 @@ pub async fn bridge_monitoring_task(
     run_bridge_monitoring(context, shutdown).await
 }
 
-async fn run_bridge_monitoring<B: BitcoinSource>(
+async fn run_bridge_monitoring<B: BitcoinTransactionSource>(
     context: Arc<BridgeMonitoringContext<B>>,
     shutdown: ShutdownGuard,
 ) -> Result<()> {
@@ -73,7 +74,7 @@ async fn run_bridge_monitoring<B: BitcoinSource>(
 }
 
 /// Refreshes operator, deposit, withdrawal, and reimbursement statuses.
-async fn refresh_bridge_status<B: BitcoinSource>(
+async fn refresh_bridge_status<B: BitcoinTransactionSource>(
     context: &BridgeMonitoringContext<B>,
 ) -> Option<(DepositIdx, DepositIdx)> {
     refresh_operator_statuses(context).await;
@@ -168,11 +169,13 @@ async fn refresh_operator_statuses<B>(context: &BridgeMonitoringContext<B>) {
     context.state().update_operators(operator_statuses).await;
 }
 
-async fn fetch_chain_tip<B>(context: &BridgeMonitoringContext<B>) -> Option<L1Height> {
-    match context.esplora().get_tip_height().await {
-        Ok(chain_tip_height) => {
-            info!(%chain_tip_height, "bitcoin chain tip");
-            Some(chain_tip_height)
+async fn fetch_chain_tip<B: BitcoinSource>(
+    context: &BridgeMonitoringContext<B>,
+) -> Option<L1BlockCommitment> {
+    match context.btc_client().get_chain_info().await {
+        Ok(info) => {
+            info!(chain_tip_height = info.tip.height, "bitcoin chain tip");
+            Some(info.tip)
         }
         Err(error) => {
             error!(%error, "failed to get Bitcoin chain tip");
@@ -277,12 +280,15 @@ pub(crate) async fn pairing_deposit_infos<B: BitcoinSource>(
     infos
 }
 
-async fn refresh_withdrawal_statuses<B>(context: &BridgeMonitoringContext<B>, tip: L1Height) {
+async fn refresh_withdrawal_statuses<B: BitcoinTransactionSource>(
+    context: &BridgeMonitoringContext<B>,
+    tip: L1BlockCommitment,
+) {
     let candidates = context.state().select_withdrawal_status_candidates().await;
     let updates = get_withdrawal_updates(
         context.bridge_rpc(),
         context.withdrawal_index_db(),
-        context.esplora(),
+        context.btc_client(),
         tip,
         &candidates,
         context.config().withdrawal_pairing_batch_size(),
@@ -301,13 +307,17 @@ async fn refresh_withdrawal_statuses<B>(context: &BridgeMonitoringContext<B>, ti
     }
 }
 
-async fn refresh_reimbursement_statuses<B>(context: &BridgeMonitoringContext<B>, tip: L1Height) {
+async fn refresh_reimbursement_statuses<B: BitcoinTransactionSource>(
+    context: &BridgeMonitoringContext<B>,
+    tip: L1BlockCommitment,
+) {
     let candidates = context
         .state()
         .select_reimbursement_status_candidates()
         .await;
     let updates =
-        get_reimbursement_updates(context.bridge_rpc(), context.esplora(), tip, &candidates).await;
+        get_reimbursement_updates(context.bridge_rpc(), context.btc_client(), tip, &candidates)
+            .await;
     if let Err(error) = context
         .state()
         .apply_reimbursement_updates(
@@ -419,8 +429,8 @@ async fn get_deposit_infos(
 /// Fetch reimbursement cache updates for paired deposits.
 async fn get_reimbursement_updates(
     rpc_manager: &bridge_rpc::RpcClientManager,
-    esplora_client: &EsploraClient,
-    chain_tip_height: L1Height,
+    btc_client: &impl BitcoinTransactionSource,
+    tip: L1BlockCommitment,
     candidates: &[DepositIdx],
 ) -> Vec<ReimbursementInfoUpdate> {
     let mut updates = Vec::new();
@@ -448,10 +458,7 @@ async fn get_reimbursement_updates(
                 let Some(txid) = terminal_reimbursement_txid(&info) else {
                     continue;
                 };
-                match esplora_client
-                    .get_tx_confirmations(txid, chain_tip_height)
-                    .await
-                {
+                match transaction_confirmations(btc_client, txid, tip).await {
                     Ok(confirmations) => Some(confirmations),
                     Err(error) => {
                         warn!(deposit_idx, %txid, %error, "failed to fetch reimbursement confirmations");
@@ -508,16 +515,24 @@ mod tests {
     use super::*;
     use std::{
         future::Future,
-        sync::atomic::{AtomicBool, Ordering},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Mutex,
+        },
         task::Poll,
     };
 
-    use axum::{routing::get, Router};
+    use crate::db::{
+        status::mock::MockBridgeStatusDb, withdrawal_index::mock::MockWithdrawalIndexerDb,
+    };
+    use crate::l1::rpc::{BitcoinChainInfo, BitcoinRpcError};
+    use crate::test_utils::make_bridge_context;
     use bitcoin::{
         hashes::Hash,
         secp256k1::{Secp256k1, SecretKey},
-        PublicKey,
+        Block, BlockHash, Network, PublicKey,
     };
+    use bitcoind_async_client::error::ClientError;
     use serde_json::{json, Value};
     use status_config::{
         test_utils::{make_bridge_config, make_bridge_operator},
@@ -528,6 +543,7 @@ mod tests {
         RpcClaimPhase, RpcDepositInfo, RpcDepositStatus, RpcReimbursementStatus,
         RpcWithdrawalStatus,
     };
+    use strata_identifiers::L1Height;
     use strata_tasks::TaskManager;
     use tokio::{runtime::Handle, sync::oneshot};
 
@@ -543,38 +559,136 @@ mod tests {
         let secret = SecretKey::from_slice(&[1; 32]).expect("test secret key");
         let key = PublicKey::new(secret.public_key(&Secp256k1::new()));
         let operator = make_bridge_operator("Operator", &key, server.url());
-        make_bridge_config(server.url(), &[operator], Some(0))
+        make_bridge_config(&[operator], Some(0))
     }
 
-    fn make_monitoring_fixture(server: &TestRpcServer) -> BridgeStatusFixture {
-        BridgeStatusFixture::with_config(make_monitoring_config(server))
+    fn make_monitoring_fixture(server: &TestRpcServer) -> BridgeStatusFixture<TestBitcoinSource> {
+        make_status_fixture(make_monitoring_config(server))
     }
 
-    async fn make_monitoring_server(
-        replies: Vec<Value>,
-        fail_tip: Arc<AtomicBool>,
-    ) -> TestRpcServer {
-        let router = Router::new()
-            .route(
-                "/blocks/tip/height",
-                get(move || {
-                    let fail_tip = Arc::clone(&fail_tip);
-                    async move {
-                        if fail_tip.load(Ordering::Relaxed) {
-                            (StatusCode::SERVICE_UNAVAILABLE, String::new())
-                        } else {
-                            (StatusCode::OK, TEST_CHAIN_TIP_HEIGHT.to_string())
-                        }
-                    }
-                }),
-            )
-            .route(
-                "/tx/{txid}/status",
-                get(|| async {
-                    Json(json!({"confirmed": true, "block_height": TEST_CHAIN_TIP_HEIGHT}))
-                }),
-            );
-        TestRpcServer::with_routes(replies, router).await
+    /// Monitoring fixture whose Bitcoin client is a [`TestBitcoinSource`].
+    fn make_status_fixture(
+        config: BridgeMonitoringConfig,
+    ) -> BridgeStatusFixture<TestBitcoinSource> {
+        BridgeStatusFixture::from_context(make_bridge_context(
+            config,
+            Arc::new(TestBitcoinSource::default()),
+            MockWithdrawalIndexerDb::default(),
+            MockBridgeStatusDb::default(),
+        ))
+    }
+
+    /// Node at a fixed tip where every transaction lookup returns the same block.
+    struct TestBitcoinSource {
+        fail_tip: AtomicBool,
+        /// Height of every looked-up transaction; `None` fails the lookup.
+        transaction_height: Mutex<Option<L1Height>>,
+        /// Whether looked-up transactions sit in a block replaced by a reorg.
+        transaction_orphaned: AtomicBool,
+    }
+
+    /// Every transaction is confirmed once, in the tip block.
+    impl Default for TestBitcoinSource {
+        fn default() -> Self {
+            Self {
+                fail_tip: AtomicBool::new(false),
+                transaction_height: Mutex::new(Some(TEST_CHAIN_TIP_HEIGHT)),
+                transaction_orphaned: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl TestBitcoinSource {
+        fn set_tip_failure(&self, fail: bool) {
+            self.fail_tip.store(fail, Ordering::Relaxed);
+        }
+
+        fn set_transaction_height(&self, height: Option<L1Height>) {
+            *self.transaction_height.lock().expect("transaction height") = height;
+        }
+
+        fn set_transaction_orphaned(&self, orphaned: bool) {
+            self.transaction_orphaned.store(orphaned, Ordering::Relaxed);
+        }
+    }
+
+    /// Canonical block hash at `height`; an orphaned block at the same height differs.
+    fn make_block_hash(height: L1Height, orphaned: bool) -> BlockHash {
+        let mut bytes = [0; 32];
+        bytes[..4].copy_from_slice(&height.to_le_bytes());
+        bytes[31] = u8::from(orphaned);
+        BlockHash::from_byte_array(bytes)
+    }
+
+    fn make_block(height: L1Height, orphaned: bool) -> L1BlockCommitment {
+        L1BlockCommitment::new(height, make_block_hash(height, orphaned).to_l1_block_id())
+    }
+
+    impl BitcoinSource for TestBitcoinSource {
+        async fn get_chain_info(&self) -> Result<BitcoinChainInfo, BitcoinRpcError> {
+            if self.fail_tip.load(Ordering::Relaxed) {
+                return Err(ClientError::Server(-28, "warming up".into()).into());
+            }
+            Ok(BitcoinChainInfo {
+                network: Network::Regtest,
+                tip: make_block(TEST_CHAIN_TIP_HEIGHT, false),
+            })
+        }
+
+        async fn get_block_hash(&self, height: L1Height) -> Result<BlockHash, BitcoinRpcError> {
+            Ok(make_block_hash(height, false))
+        }
+
+        async fn get_block_at(&self, _height: L1Height) -> Result<Block, BitcoinRpcError> {
+            unreachable!("bridge monitoring reads no blocks")
+        }
+    }
+
+    impl BitcoinTransactionSource for TestBitcoinSource {
+        async fn get_transaction_block(
+            &self,
+            _txid: Txid,
+        ) -> Result<Option<L1BlockCommitment>, BitcoinRpcError> {
+            let orphaned = self.transaction_orphaned.load(Ordering::Relaxed);
+            match *self.transaction_height.lock().expect("transaction height") {
+                Some(height) => Ok(Some(make_block(height, orphaned))),
+                None => Err(ClientError::Server(-1, "lookup failed".into()).into()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn orphaned_transaction_has_no_confirmations() {
+        let source = TestBitcoinSource::default();
+        source.set_transaction_height(Some(1));
+        source.set_transaction_orphaned(true);
+        let txid = Txid::from_byte_array([3; 32]);
+        assert_eq!(
+            transaction_confirmations(&source, txid, make_block(TEST_CHAIN_TIP_HEIGHT, false))
+                .await
+                .expect("confirmation lookup"),
+            0
+        );
+        source.set_transaction_orphaned(false);
+        assert_eq!(
+            transaction_confirmations(&source, txid, make_block(TEST_CHAIN_TIP_HEIGHT, false))
+                .await
+                .expect("confirmation lookup"),
+            u64::from(TEST_CHAIN_TIP_HEIGHT)
+        );
+    }
+
+    #[tokio::test]
+    async fn transaction_above_snapshot_tip_has_no_confirmations() {
+        let source = TestBitcoinSource::default();
+        source.set_transaction_height(Some(TEST_CHAIN_TIP_HEIGHT + 1));
+        let txid = Txid::from_byte_array([3; 32]);
+        assert_eq!(
+            transaction_confirmations(&source, txid, make_block(TEST_CHAIN_TIP_HEIGHT, false))
+                .await
+                .expect("confirmation lookup"),
+            0
+        );
     }
 
     fn make_completed_deposit_reply() -> Value {
@@ -588,15 +702,12 @@ mod tests {
 
     #[tokio::test]
     async fn pairing_waits_for_an_indexed_withdrawal_before_polling_deposits() {
-        let server = make_monitoring_server(
-            vec![
-                json!({"result": 1}),
-                json!({"result": [0]}),
-                json!({"result": 1}),
-                json!({"result": [0]}),
-            ],
-            Arc::new(AtomicBool::new(false)),
-        )
+        let server = TestRpcServer::new(vec![
+            json!({"result": 1}),
+            json!({"result": [0]}),
+            json!({"result": 1}),
+            json!({"result": [0]}),
+        ])
         .await;
         let fixture = make_monitoring_fixture(&server);
         let observed = make_deposit_info(DepositStatus::InProgress);
@@ -624,14 +735,11 @@ mod tests {
 
     #[tokio::test]
     async fn operator_failure_reports_offline_and_continues_refresh() {
-        let server = make_monitoring_server(
-            vec![
-                make_rpc_error_reply(),
-                json!({"result": [0]}),
-                make_completed_deposit_reply(),
-            ],
-            Arc::new(AtomicBool::new(false)),
-        )
+        let server = TestRpcServer::new(vec![
+            make_rpc_error_reply(),
+            json!({"result": [0]}),
+            make_completed_deposit_reply(),
+        ])
         .await;
         let fixture = make_monitoring_fixture(&server);
 
@@ -651,16 +759,13 @@ mod tests {
     async fn failed_status_lookups_keep_rows_and_cursors() {
         let previous_reimbursement = make_reimbursement_info(4, ReimbursementStatus::InProgress);
         // Keep the tip and deposit indices available so the poll attempts all three status queries.
-        let server = make_monitoring_server(
-            vec![
-                json!({"result": 1}),   // Operator uptime.
-                json!({"result": [0]}), // Known deposit indices.
-                make_rpc_error_reply(), // Deposit info lookup fails.
-                make_rpc_error_reply(), // Withdrawal status lookup fails.
-                make_rpc_error_reply(), // Reimbursement status lookup fails.
-            ],
-            Arc::new(AtomicBool::new(false)),
-        )
+        let server = TestRpcServer::new(vec![
+            json!({"result": 1}),   // Operator uptime.
+            json!({"result": [0]}), // Known deposit indices.
+            make_rpc_error_reply(), // Deposit info lookup fails.
+            make_rpc_error_reply(), // Withdrawal status lookup fails.
+            make_rpc_error_reply(), // Reimbursement status lookup fails.
+        ])
         .await;
         let fixture = make_monitoring_fixture(&server);
 
@@ -712,15 +817,12 @@ mod tests {
     async fn absent_status_answers_keep_rows_and_cursors() {
         let previous_reimbursement = make_reimbursement_info(4, ReimbursementStatus::InProgress);
         // Return valid null responses for withdrawal and reimbursement queries, not RPC errors.
-        let server = make_monitoring_server(
-            vec![
-                json!({"result": 1}),    // Operator uptime.
-                json!({"result": []}),   // No deposit info queries this poll.
-                json!({"result": null}), // No withdrawal status returned.
-                json!({"result": null}), // No reimbursement status returned.
-            ],
-            Arc::new(AtomicBool::new(false)),
-        )
+        let server = TestRpcServer::new(vec![
+            json!({"result": 1}),    // Operator uptime.
+            json!({"result": []}),   // No deposit info queries this poll.
+            json!({"result": null}), // No withdrawal status returned.
+            json!({"result": null}), // No reimbursement status returned.
+        ])
         .await;
         let fixture = make_monitoring_fixture(&server);
 
@@ -766,22 +868,15 @@ mod tests {
         let withdrawal = json!({"result": RpcWithdrawalStatus::Complete { fulfillment_txid }});
         let reimbursement =
             json!({"result": RpcReimbursementStatus::Complete { claim_txid, payout_txid }});
-        let server = TestRpcServer::with_routes(
-            // One poll: uptime, indices, then successful deposit, withdrawal and reimbursement statuses.
-            vec![
-                json!({"result": 1}),
-                json!({"result": [0]}),
-                withdrawal,
-                reimbursement,
-            ],
-            // The tip is available, but transaction confirmation requests return HTTP 404.
-            Router::new().route(
-                "/blocks/tip/height",
-                get(|| async { TEST_CHAIN_TIP_HEIGHT.to_string() }),
-            ),
-        )
+        let server = TestRpcServer::new(vec![
+            json!({"result": 1}),
+            json!({"result": [0]}),
+            withdrawal,
+            reimbursement,
+        ])
         .await;
         let fixture = make_monitoring_fixture(&server);
+        fixture.context().btc_client().set_transaction_height(None);
         fixture.index_withdrawal_event(1);
         let deposit = make_deposit_info(DepositStatus::Complete);
         fixture.seed_deposits(&[deposit]).await;
@@ -832,19 +927,16 @@ mod tests {
         let reimbursement_reply = json!({"result": RpcReimbursementStatus::InProgress {
             claim_txid, phase: RpcClaimPhase::Claimed,
         }});
-        let server = make_monitoring_server(
-            vec![
-                json!({"result": 1}),
-                make_rpc_error_reply(),
-                withdrawal_reply.clone(),
-                reimbursement_reply.clone(),
-                json!({"result": 1}),
-                json!({"result": [0]}),
-                withdrawal_reply,
-                reimbursement_reply,
-            ],
-            Arc::new(AtomicBool::new(false)),
-        )
+        let server = TestRpcServer::new(vec![
+            json!({"result": 1}),
+            make_rpc_error_reply(),
+            withdrawal_reply.clone(),
+            reimbursement_reply.clone(),
+            json!({"result": 1}),
+            json!({"result": [0]}),
+            withdrawal_reply,
+            reimbursement_reply,
+        ])
         .await;
         let fixture = make_monitoring_fixture(&server);
         fixture.index_withdrawal_event(1);
@@ -907,20 +999,17 @@ mod tests {
 
     #[tokio::test]
     async fn tip_failure_preserves_rows_and_does_not_pair_without_l1_evidence() {
-        let fail_tip = Arc::new(AtomicBool::new(true));
-        let server = make_monitoring_server(
-            vec![
-                json!({"result": 1}),
-                json!({"result": [0]}),
-                make_completed_deposit_reply(),
-                json!({"result": 1}),
-                json!({"result": [0]}),
-                make_completed_deposit_reply(),
-            ],
-            Arc::clone(&fail_tip),
-        )
+        let server = TestRpcServer::new(vec![
+            json!({"result": 1}),
+            json!({"result": [0]}),
+            make_completed_deposit_reply(),
+            json!({"result": 1}),
+            json!({"result": [0]}),
+            make_completed_deposit_reply(),
+        ])
         .await;
         let fixture = make_monitoring_fixture(&server);
+        fixture.context().btc_client().set_tip_failure(true);
         fixture.index_withdrawal_event(1);
         let deposit = make_deposit_info(DepositStatus::Complete);
         fixture.seed_deposits(&[deposit]).await;
@@ -962,7 +1051,7 @@ mod tests {
             .any(|method| method == "stratabridge_reimbursementStatus"));
 
         // Recovery of the status endpoint alone is still insufficient without an observed DT.
-        fail_tip.store(false, Ordering::Relaxed);
+        fixture.context().btc_client().set_tip_failure(false);
         refresh_bridge_status(fixture.context()).await;
         assert!(fixture.snapshot().withdrawal_pairings.is_empty());
         assert!(fixture.bridge_status().await.withdrawals.is_empty());
@@ -970,12 +1059,10 @@ mod tests {
 
     #[tokio::test]
     async fn missing_pairing_index_is_reported_without_advancing() {
-        let server = make_monitoring_server(
-            vec![json!({"result": 1}), json!({"result": [352, 353]})],
-            Arc::new(AtomicBool::new(true)),
-        )
-        .await;
+        let server =
+            TestRpcServer::new(vec![json!({"result": 1}), json!({"result": [352, 353]})]).await;
         let fixture = make_monitoring_fixture(&server);
+        fixture.context().btc_client().set_tip_failure(true);
         fixture.index_withdrawal_event(1);
         assert_eq!(
             refresh_bridge_status(fixture.context()).await,
@@ -990,17 +1077,15 @@ mod tests {
 
     #[tokio::test]
     async fn tip_failure_fetches_only_pairing_candidates() {
-        let server = make_monitoring_server(
-            vec![
-                json!({"result": 1}),
-                json!({"result": [0, 1]}),
-                make_completed_deposit_reply(),
-            ],
-            Arc::new(AtomicBool::new(true)),
-        )
+        let server = TestRpcServer::new(vec![
+            json!({"result": 1}),
+            json!({"result": [0, 1]}),
+            make_completed_deposit_reply(),
+        ])
         .await;
         let config = make_monitoring_config(&server).with_withdrawal_pairing_batch_size(1);
-        let fixture = BridgeStatusFixture::with_config(config);
+        let fixture = make_status_fixture(config);
+        fixture.context().btc_client().set_tip_failure(true);
 
         // The pairing batch only needs the first deposit.
         fixture.index_withdrawal_event(1);
@@ -1030,15 +1115,12 @@ mod tests {
     async fn withdrawal_failure_preserves_completion_and_allows_reimbursement() {
         let claim_txid = Txid::from_byte_array([4; 32]);
         let payout_txid = Txid::from_byte_array([5; 32]);
-        let server = make_monitoring_server(
-            vec![
-                json!({"result": 1}),
-                json!({"result": []}),
-                make_rpc_error_reply(),
-                json!({"result": RpcReimbursementStatus::Complete { claim_txid, payout_txid }}),
-            ],
-            Arc::new(AtomicBool::new(false)),
-        )
+        let server = TestRpcServer::new(vec![
+            json!({"result": 1}),
+            json!({"result": []}),
+            make_rpc_error_reply(),
+            json!({"result": RpcReimbursementStatus::Complete { claim_txid, payout_txid }}),
+        ])
         .await;
         let fixture = make_monitoring_fixture(&server);
         fixture.index_withdrawal_event(1);
@@ -1076,7 +1158,7 @@ mod tests {
 
     /// Runs the pairing step for completed deposits from the current pairing cursor.
     async fn pair_completed_deposits(
-        fixture: &BridgeStatusFixture,
+        fixture: &BridgeStatusFixture<impl Sized>,
         deposit_indices: &[DepositIdx],
     ) -> Vec<WithdrawalPairing> {
         let pairing_cursor = fixture.state().withdrawal_pairing_cursor().await;
@@ -1221,12 +1303,9 @@ mod tests {
             } else {
                 json!({"result": []})
             };
-            let server = make_monitoring_server(
-                vec![json!({"result": 1}), indices_reply],
-                Arc::new(AtomicBool::new(fail_tip)),
-            )
-            .await;
+            let server = TestRpcServer::new(vec![json!({"result": 1}), indices_reply]).await;
             let fixture = make_monitoring_fixture(&server);
+            fixture.context().btc_client().set_tip_failure(fail_tip);
             let deposit = make_deposit_info(DepositStatus::Complete);
             fixture.seed_deposits(&[deposit]).await;
 

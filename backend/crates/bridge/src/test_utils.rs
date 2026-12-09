@@ -10,7 +10,7 @@ use std::{
 use bitcoin::{hashes::Hash, Txid};
 pub(crate) use status_config::test_utils::TEST_MAX_CONFIRMATIONS;
 use status_config::{
-    test_utils::{make_bitcoin_observer_config, make_bridge_config, LOCAL_ESPLORA_URL},
+    test_utils::{make_bitcoin_observer_config, make_bridge_config},
     BridgeMonitoringConfig,
 };
 use strata_bridge_primitives::types::DepositIdx;
@@ -37,17 +37,18 @@ use crate::{
     withdrawal_indexer::TASK_NAME,
 };
 
-/// Monitoring context over a mock Bitcoin source and mock observer storage.
-pub(crate) fn make_bridge_context(
+/// Monitoring context over the given Bitcoin client and mock observer storage.
+pub(crate) fn make_bridge_context<B>(
     config: BridgeMonitoringConfig,
+    btc_client: Arc<B>,
     withdrawal_index_db: impl WithdrawalIndexerDb,
     status_db: impl BridgeStatusDb,
-) -> BridgeMonitoringContext<MockBitcoinSource> {
+) -> BridgeMonitoringContext<B> {
     BridgeMonitoringContext::new(
         config,
         make_bitcoin_observer_config(),
         Arc::new(make_bitcoin_params(&[(&make_observer_bridge(), 1)])),
-        Arc::new(MockBitcoinSource::default()),
+        btc_client,
         Arc::new(MockBitcoinObserverDb::default()),
         Arc::new(status_db),
         Arc::new(withdrawal_index_db),
@@ -69,17 +70,9 @@ impl Default for BridgeStatusFixture {
 impl BridgeStatusFixture {
     pub(crate) fn new(status_db: impl BridgeStatusDb) -> Self {
         Self::with_dbs(
-            make_bridge_config(LOCAL_ESPLORA_URL, &[], None),
+            make_bridge_config(&[], None),
             MockWithdrawalIndexerDb::default(),
             status_db,
-        )
-    }
-
-    pub(crate) fn with_config(config: BridgeMonitoringConfig) -> Self {
-        Self::with_dbs(
-            config,
-            MockWithdrawalIndexerDb::default(),
-            MockBridgeStatusDb::default(),
         )
     }
 
@@ -88,7 +81,12 @@ impl BridgeStatusFixture {
         withdrawal_index_db: impl WithdrawalIndexerDb,
         status_db: impl BridgeStatusDb,
     ) -> Self {
-        Self::from_context(make_bridge_context(config, withdrawal_index_db, status_db))
+        Self::from_context(make_bridge_context(
+            config,
+            Arc::new(MockBitcoinSource::default()),
+            withdrawal_index_db,
+            status_db,
+        ))
     }
 
     /// Rebuilds the context from a copy of both databases' persisted records.
@@ -246,7 +244,7 @@ pub(crate) fn make_unique_db_path(test_name: &str) -> PathBuf {
 }
 
 pub(crate) fn make_retry_config() -> RetryConfig {
-    make_bridge_config(LOCAL_ESPLORA_URL, &[], Some(3)).retry_policy()
+    make_bridge_config(&[], Some(3)).retry_policy()
 }
 
 pub(crate) fn make_deposit_info(status: DepositStatus) -> DepositInfo {

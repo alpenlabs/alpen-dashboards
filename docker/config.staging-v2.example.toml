@@ -1,6 +1,7 @@
 # Backend configuration for local Docker testing against staging-v2.
 # Copy to config.staging-v2.toml, which git ignores, and fill in the RPC credentials.
 # host.docker.internal reaches port-forwards running on the host.
+# The Bitcoin node must have a fully synced transaction index (txindex=1).
 datadir     = "data"
 params_path = "bridge-params.toml"
 
@@ -16,8 +17,6 @@ params_path = "bridge-params.toml"
   port = 3000
 
 [bridge]
-  # Required until the Bitcoin node replaces Esplora in the next stacked PR.
-  esplora_url               = "http://host.docker.internal:3002"
   max_tx_confirmations      = 6
   status_refetch_interval_s = 120
 
