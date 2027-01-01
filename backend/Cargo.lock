@@ -1541,7 +1541,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2828,7 +2828,7 @@ dependencies = [
  "moho-types",
  "ssz 0.17.0",
  "ssz_derive 0.17.0",
- "strata-merkle",
+ "strata-merkle 0.2.0",
  "strata-predicate",
  "thiserror 2.0.21",
  "tree_hash 0.17.0",
@@ -2869,7 +2869,7 @@ dependencies = [
  "ssz_derive 0.17.0",
  "ssz_primitives 0.17.0",
  "ssz_types 0.17.0",
- "strata-merkle",
+ "strata-merkle 0.2.0",
  "strata-predicate",
  "thiserror 2.0.21",
  "tree_hash 0.17.0",
@@ -3464,7 +3464,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3891,7 +3891,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3971,7 +3971,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs 1.0.10",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4457,6 +4457,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sizzle-parser"
+version = "0.19.0"
+source = "git+https://github.com/alpenlabs/ssz-gen?tag=v0.19.0#8d6b0e2694f43858dd039d36fb744dbb5f85f845"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4553,6 +4561,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ssz"
+version = "0.19.0"
+source = "git+https://github.com/alpenlabs/ssz-gen?tag=v0.19.0#8d6b0e2694f43858dd039d36fb744dbb5f85f845"
+dependencies = [
+ "hex",
+ "itertools 0.15.0",
+ "serde",
+ "smallvec",
+ "ssz_primitives 0.19.0",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ssz_codegen"
 version = "0.16.0"
 source = "git+https://github.com/alpenlabs/ssz-gen?tag=v0.16.0#a43cb62e88b22a4626dddc158bcd09b298c103e7"
@@ -4593,6 +4614,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ssz_codegen"
+version = "0.19.0"
+source = "git+https://github.com/alpenlabs/ssz-gen?tag=v0.19.0#8d6b0e2694f43858dd039d36fb744dbb5f85f845"
+dependencies = [
+ "prettyplease",
+ "proc-macro2",
+ "quote",
+ "serde",
+ "sizzle-parser 0.19.0",
+ "ssz 0.19.0",
+ "ssz_derive 0.19.0",
+ "ssz_primitives 0.19.0",
+ "ssz_types 0.19.0",
+ "syn 2.0.119",
+ "toml 1.1.8+spec-1.1.0",
+ "tree_hash 0.19.0",
+ "tree_hash_derive 0.19.0",
+]
+
+[[package]]
 name = "ssz_derive"
 version = "0.16.0"
 source = "git+https://github.com/alpenlabs/ssz-gen?tag=v0.16.0#a43cb62e88b22a4626dddc158bcd09b298c103e7"
@@ -4606,6 +4647,16 @@ dependencies = [
 name = "ssz_derive"
 version = "0.17.0"
 source = "git+https://github.com/alpenlabs/ssz-gen?tag=v0.17.0#9e33fe8a5cafea88058c0e28dd7ef8b6716352bf"
+dependencies = [
+ "darling",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "ssz_derive"
+version = "0.19.0"
+source = "git+https://github.com/alpenlabs/ssz-gen?tag=v0.19.0#8d6b0e2694f43858dd039d36fb744dbb5f85f845"
 dependencies = [
  "darling",
  "quote",
@@ -4626,6 +4677,16 @@ dependencies = [
 name = "ssz_primitives"
 version = "0.17.0"
 source = "git+https://github.com/alpenlabs/ssz-gen?tag=v0.17.0#9e33fe8a5cafea88058c0e28dd7ef8b6716352bf"
+dependencies = [
+ "hex",
+ "rand 0.8.7",
+ "ruint",
+]
+
+[[package]]
+name = "ssz_primitives"
+version = "0.19.0"
+source = "git+https://github.com/alpenlabs/ssz-gen?tag=v0.19.0#8d6b0e2694f43858dd039d36fb744dbb5f85f845"
 dependencies = [
  "hex",
  "rand 0.8.7",
@@ -4661,6 +4722,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ssz_types"
+version = "0.19.0"
+source = "git+https://github.com/alpenlabs/ssz-gen?tag=v0.19.0#8d6b0e2694f43858dd039d36fb744dbb5f85f845"
+dependencies = [
+ "itertools 0.15.0",
+ "serde",
+ "serde_derive",
+ "ssz 0.19.0",
+ "ssz_primitives 0.19.0",
+ "thiserror 2.0.21",
+ "tree_hash 0.19.0",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4692,7 +4767,7 @@ dependencies = [
  "sled",
  "status-config",
  "status-utils",
- "strata-asm-common",
+ "strata-asm-common 0.6.0",
  "strata-asm-proto-bridge-txs",
  "strata-bridge-common",
  "strata-bridge-primitives",
@@ -4700,7 +4775,7 @@ dependencies = [
  "strata-bridge-tx-graph",
  "strata-btc-types 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
  "strata-identifiers 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
- "strata-l1-txfmt",
+ "strata-l1-txfmt 0.1.0",
  "strata-primitives",
  "strata-retry",
  "strata-tasks",
@@ -4811,7 +4886,7 @@ dependencies = [
  "ssz_derive 0.17.0",
  "ssz_primitives 0.17.0",
  "ssz_types 0.17.0",
- "strata-asm-manifest-types",
+ "strata-asm-manifest-types 0.1.0",
  "strata-identifiers 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
  "strata-ol-logs",
  "strata-predicate",
@@ -4829,17 +4904,39 @@ dependencies = [
  "ssz 0.17.0",
  "ssz_derive 0.17.0",
  "ssz_types 0.17.0",
- "strata-asm-manifest-types",
- "strata-asm-state",
+ "strata-asm-manifest-types 0.1.0",
+ "strata-asm-state 0.1.0",
  "strata-btc-types 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
- "strata-btc-verification",
+ "strata-btc-verification 0.1.0",
  "strata-identifiers 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
- "strata-l1-txfmt",
- "strata-merkle",
- "strata-msg-fmt",
+ "strata-l1-txfmt 0.1.0",
+ "strata-merkle 0.2.0",
+ "strata-msg-fmt 0.1.0",
  "thiserror 2.0.21",
  "tracing",
- "zkaleido-logging",
+ "zkaleido-logging 0.1.0 (git+https://github.com/alpenlabs/zkaleido?tag=v0.4.0)",
+]
+
+[[package]]
+name = "strata-asm-common"
+version = "0.6.0"
+source = "git+https://github.com/alpenlabs/asm?tag=v0.6.2#3227c13905559fcc5c9bc1062e3031d7957e74d5"
+dependencies = [
+ "bitcoin",
+ "ssz 0.19.0",
+ "ssz_derive 0.19.0",
+ "ssz_types 0.19.0",
+ "strata-asm-manifest-types 0.6.0",
+ "strata-asm-state 0.6.0",
+ "strata-btc-types 0.6.0",
+ "strata-btc-verification 0.6.0",
+ "strata-identifiers 0.6.0",
+ "strata-l1-txfmt 0.6.0",
+ "strata-merkle 0.6.0",
+ "strata-msg-fmt 0.6.0",
+ "thiserror 2.0.21",
+ "tracing",
+ "zkaleido-logging 0.1.0 (git+https://github.com/alpenlabs/zkaleido?tag=v0.6.0)",
 ]
 
 [[package]]
@@ -4848,11 +4945,11 @@ version = "0.1.0"
 source = "git+https://github.com/alpenlabs/asm?tag=v0.5.0-rc.1#7ada090580ac12af9cd411254415090725efcec1"
 dependencies = [
  "strata-asm-checkpoint-types",
- "strata-asm-common",
+ "strata-asm-common 0.1.0",
  "strata-codec 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
  "strata-codec-utils",
  "strata-identifiers 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
- "strata-msg-fmt",
+ "strata-msg-fmt 0.1.0",
  "strata-predicate",
 ]
 
@@ -4870,10 +4967,30 @@ dependencies = [
  "strata-codec 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
  "strata-crypto 0.3.0-alpha.1 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
  "strata-identifiers 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
- "strata-msg-fmt",
+ "strata-msg-fmt 0.1.0",
  "thiserror 2.0.21",
  "tree_hash 0.17.0",
  "tree_hash_derive 0.17.0",
+]
+
+[[package]]
+name = "strata-asm-manifest-types"
+version = "0.6.0"
+source = "git+https://github.com/alpenlabs/asm?tag=v0.6.2#3227c13905559fcc5c9bc1062e3031d7957e74d5"
+dependencies = [
+ "serde",
+ "ssz 0.19.0",
+ "ssz_codegen 0.19.0",
+ "ssz_derive 0.19.0",
+ "ssz_primitives 0.19.0",
+ "ssz_types 0.19.0",
+ "strata-codec 0.6.0",
+ "strata-crypto 0.6.0",
+ "strata-identifiers 0.6.0",
+ "strata-msg-fmt 0.6.0",
+ "thiserror 2.0.21",
+ "tree_hash 0.19.0",
+ "tree_hash_derive 0.19.0",
 ]
 
 [[package]]
@@ -4885,8 +5002,8 @@ dependencies = [
  "strata-asm-admin-types",
  "strata-asm-bridge-types",
  "strata-asm-checkpoint-types",
- "strata-btc-verification",
- "strata-l1-txfmt",
+ "strata-btc-verification 0.1.0",
+ "strata-l1-txfmt 0.1.0",
  "thiserror 2.0.21",
 ]
 
@@ -4901,10 +5018,10 @@ dependencies = [
  "moho-types",
  "ssz 0.17.0",
  "ssz_derive 0.17.0",
- "strata-asm-common",
+ "strata-asm-common 0.1.0",
  "strata-asm-logs",
  "strata-asm-stf",
- "strata-btc-verification",
+ "strata-btc-verification 0.1.0",
  "strata-predicate",
  "tree_hash 0.17.0",
  "zkaleido",
@@ -4923,7 +5040,7 @@ dependencies = [
  "strata-asm-admin-threshold-sig",
  "strata-asm-admin-types",
  "strata-asm-bridge-types",
- "strata-asm-common",
+ "strata-asm-common 0.1.0",
  "strata-asm-logs",
  "strata-asm-proto-admin-txs",
  "strata-asm-proto-bridge-msgs",
@@ -4947,11 +5064,11 @@ dependencies = [
  "strata-asm-admin-threshold-sig",
  "strata-asm-admin-types",
  "strata-asm-bridge-types",
- "strata-asm-common",
+ "strata-asm-common 0.1.0",
  "strata-crypto 0.3.0-alpha.1 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
  "strata-identifiers 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
  "strata-l1-envelope-fmt",
- "strata-l1-txfmt",
+ "strata-l1-txfmt 0.1.0",
  "strata-predicate",
  "thiserror 2.0.21",
 ]
@@ -4963,7 +5080,7 @@ source = "git+https://github.com/alpenlabs/asm?tag=v0.5.0-rc.1#7ada090580ac12af9
 dependencies = [
  "bitcoin",
  "strata-asm-bridge-types",
- "strata-asm-common",
+ "strata-asm-common 0.1.0",
  "strata-asm-logs",
  "strata-asm-proto-bridge-msgs",
  "strata-asm-proto-bridge-state",
@@ -4982,7 +5099,7 @@ dependencies = [
  "ssz 0.17.0",
  "ssz_derive 0.17.0",
  "strata-asm-bridge-types",
- "strata-asm-common",
+ "strata-asm-common 0.1.0",
  "strata-asm-proto-bridge-txs",
  "strata-crypto 0.3.0-alpha.1 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
 ]
@@ -4999,7 +5116,7 @@ dependencies = [
  "ssz 0.17.0",
  "ssz_derive 0.17.0",
  "strata-asm-bridge-types",
- "strata-asm-common",
+ "strata-asm-common 0.1.0",
  "strata-asm-proto-bridge-txs",
  "strata-btc-types 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
  "strata-crypto 0.3.0-alpha.1 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
@@ -5016,11 +5133,11 @@ dependencies = [
  "bitcoin",
  "bitcoin-bosd 0.12.0",
  "strata-asm-bridge-types",
- "strata-asm-common",
+ "strata-asm-common 0.1.0",
  "strata-btc-types 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
  "strata-codec 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
  "strata-crypto 0.3.0-alpha.1 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
- "strata-l1-txfmt",
+ "strata-l1-txfmt 0.1.0",
  "thiserror 2.0.21",
 ]
 
@@ -5047,7 +5164,7 @@ version = "0.1.0"
 source = "git+https://github.com/alpenlabs/asm?tag=v0.5.0-rc.1#7ada090580ac12af9cd411254415090725efcec1"
 dependencies = [
  "strata-asm-checkpoint-types",
- "strata-asm-common",
+ "strata-asm-common 0.1.0",
  "strata-asm-logs",
  "strata-asm-proto-bridge-msgs",
  "strata-asm-proto-checkpoint-msgs",
@@ -5063,7 +5180,7 @@ source = "git+https://github.com/alpenlabs/asm?tag=v0.5.0-rc.1#7ada090580ac12af9
 dependencies = [
  "ssz 0.17.0",
  "ssz_derive 0.17.0",
- "strata-asm-common",
+ "strata-asm-common 0.1.0",
  "strata-asm-proto-checkpoint-txs",
  "strata-btc-types 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
  "strata-identifiers 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
@@ -5077,11 +5194,11 @@ source = "git+https://github.com/alpenlabs/asm?tag=v0.5.0-rc.1#7ada090580ac12af9
 dependencies = [
  "bitcoin",
  "strata-asm-checkpoint-types",
- "strata-asm-common",
+ "strata-asm-common 0.1.0",
  "strata-codec 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
  "strata-codec-utils",
  "strata-l1-envelope-fmt",
- "strata-l1-txfmt",
+ "strata-l1-txfmt 0.1.0",
  "thiserror 2.0.21",
 ]
 
@@ -5090,7 +5207,7 @@ name = "strata-asm-spec"
 version = "0.1.0"
 source = "git+https://github.com/alpenlabs/asm?tag=v0.5.0-rc.1#7ada090580ac12af9cd411254415090725efcec1"
 dependencies = [
- "strata-asm-common",
+ "strata-asm-common 0.1.0",
  "strata-asm-params",
  "strata-asm-proto-admin",
  "strata-asm-proto-bridge",
@@ -5108,13 +5225,33 @@ dependencies = [
  "ssz_derive 0.17.0",
  "ssz_primitives 0.17.0",
  "ssz_types 0.17.0",
- "strata-asm-manifest-types",
- "strata-btc-verification",
+ "strata-asm-manifest-types 0.1.0",
+ "strata-btc-verification 0.1.0",
  "strata-identifiers 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
- "strata-l1-txfmt",
- "strata-merkle",
+ "strata-l1-txfmt 0.1.0",
+ "strata-merkle 0.2.0",
  "tree_hash 0.17.0",
  "tree_hash_derive 0.17.0",
+]
+
+[[package]]
+name = "strata-asm-state"
+version = "0.6.0"
+source = "git+https://github.com/alpenlabs/asm?tag=v0.6.2#3227c13905559fcc5c9bc1062e3031d7957e74d5"
+dependencies = [
+ "serde",
+ "ssz 0.19.0",
+ "ssz_codegen 0.19.0",
+ "ssz_derive 0.19.0",
+ "ssz_primitives 0.19.0",
+ "ssz_types 0.19.0",
+ "strata-asm-manifest-types 0.6.0",
+ "strata-btc-verification 0.6.0",
+ "strata-identifiers 0.6.0",
+ "strata-l1-txfmt 0.6.0",
+ "strata-merkle 0.6.0",
+ "tree_hash 0.19.0",
+ "tree_hash_derive 0.19.0",
 ]
 
 [[package]]
@@ -5124,10 +5261,10 @@ source = "git+https://github.com/alpenlabs/asm?tag=v0.5.0-rc.1#7ada090580ac12af9
 dependencies = [
  "bitcoin",
  "ssz_types 0.17.0",
- "strata-asm-common",
- "strata-btc-verification",
+ "strata-asm-common 0.1.0",
+ "strata-btc-verification 0.1.0",
  "strata-identifiers 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
- "strata-l1-txfmt",
+ "strata-l1-txfmt 0.1.0",
 ]
 
 [[package]]
@@ -5142,7 +5279,7 @@ dependencies = [
  "secp256k1 0.29.1",
  "serde",
  "strata-bridge-primitives",
- "strata-l1-txfmt",
+ "strata-l1-txfmt 0.1.0",
  "strata-logging",
  "strata-predicate",
  "thiserror 2.0.21",
@@ -5176,14 +5313,14 @@ dependencies = [
  "secp256k1 0.29.1",
  "ssz 0.17.0",
  "ssz_derive 0.17.0",
- "strata-asm-common",
+ "strata-asm-common 0.1.0",
  "strata-asm-proto-bridge",
  "strata-asm-proto-bridge-txs",
  "strata-bridge-connectors",
  "strata-bridge-proof",
  "strata-bridge-proof-common",
  "strata-btc-types 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
- "strata-merkle",
+ "strata-merkle 0.2.0",
  "strata-predicate",
  "zkaleido",
 ]
@@ -5262,14 +5399,14 @@ dependencies = [
  "serde_json",
  "ssz 0.17.0",
  "ssz_derive 0.17.0",
- "strata-asm-common",
+ "strata-asm-common 0.1.0",
  "strata-asm-params",
  "strata-asm-proof-impl",
  "strata-asm-proto-bridge",
  "strata-asm-proto-bridge-txs",
  "strata-asm-spec",
  "strata-bridge-proof-common",
- "strata-merkle",
+ "strata-merkle 0.2.0",
  "strata-predicate",
  "zkaleido",
 ]
@@ -5288,7 +5425,7 @@ dependencies = [
  "ssz 0.17.0",
  "strata-asm-proto-bridge",
  "strata-asm-proto-bridge-txs",
- "strata-merkle",
+ "strata-merkle 0.2.0",
  "strata-predicate",
  "thiserror 2.0.21",
  "tokio",
@@ -5323,14 +5460,14 @@ dependencies = [
  "musig2 0.1.1",
  "serde",
  "serde-big-array",
- "strata-asm-common",
+ "strata-asm-common 0.1.0",
  "strata-asm-proto-bridge-txs",
  "strata-bridge-connectors",
  "strata-bridge-counterproof",
  "strata-bridge-p2p-types",
  "strata-bridge-primitives",
  "strata-bridge-tx-graph",
- "strata-l1-txfmt",
+ "strata-l1-txfmt 0.1.0",
  "strata-mosaic-client-api",
  "strata-predicate",
  "thiserror 2.0.21",
@@ -5352,7 +5489,7 @@ dependencies = [
  "strata-asm-proto-bridge-txs",
  "strata-bridge-connectors",
  "strata-bridge-primitives",
- "strata-l1-txfmt",
+ "strata-l1-txfmt 0.1.0",
  "tracing",
 ]
 
@@ -5400,6 +5537,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "strata-btc-types"
+version = "0.6.0"
+source = "git+https://github.com/alpenlabs/strata-common?tag=v0.6.0#80bf497552e631886aaa3f9c3326c4098266a975"
+dependencies = [
+ "arbitrary",
+ "bitcoin",
+ "bitcoin-bosd 0.12.0",
+ "serde",
+ "ssz 0.19.0",
+ "ssz_codegen 0.19.0",
+ "ssz_derive 0.19.0",
+ "ssz_primitives 0.19.0",
+ "ssz_types 0.19.0",
+ "strata-codec 0.6.0",
+ "strata-identifiers 0.6.0",
+ "thiserror 2.0.21",
+ "tree_hash 0.19.0",
+ "tree_hash_derive 0.19.0",
+]
+
+[[package]]
 name = "strata-btc-verification"
 version = "0.1.0"
 source = "git+https://github.com/alpenlabs/asm?tag=v0.5.0-rc.1#7ada090580ac12af9cd411254415090725efcec1"
@@ -5422,6 +5580,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "strata-btc-verification"
+version = "0.6.0"
+source = "git+https://github.com/alpenlabs/asm?tag=v0.6.2#3227c13905559fcc5c9bc1062e3031d7957e74d5"
+dependencies = [
+ "arbitrary",
+ "bitcoin",
+ "serde",
+ "sha2 0.10.9",
+ "ssz 0.19.0",
+ "ssz_codegen 0.19.0",
+ "ssz_derive 0.19.0",
+ "ssz_primitives 0.19.0",
+ "ssz_types 0.19.0",
+ "strata-btc-types 0.6.0",
+ "strata-crypto 0.6.0",
+ "strata-identifiers 0.6.0",
+ "thiserror 2.0.21",
+ "tree_hash 0.19.0",
+ "tree_hash_derive 0.19.0",
+]
+
+[[package]]
 name = "strata-checkpoint-verification"
 version = "0.1.0"
 source = "git+https://github.com/alpenlabs/asm?tag=v0.5.0-rc.1#7ada090580ac12af9cd411254415090725efcec1"
@@ -5434,7 +5614,7 @@ dependencies = [
  "ssz_types 0.17.0",
  "strata-asm-bridge-types",
  "strata-asm-checkpoint-types",
- "strata-asm-manifest-types",
+ "strata-asm-manifest-types 0.1.0",
  "strata-btc-types 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
  "strata-crypto 0.3.0-alpha.1 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
  "strata-identifiers 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
@@ -5442,7 +5622,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tree_hash 0.17.0",
  "tree_hash_derive 0.17.0",
- "zkaleido-logging",
+ "zkaleido-logging 0.1.0 (git+https://github.com/alpenlabs/zkaleido?tag=v0.4.0)",
 ]
 
 [[package]]
@@ -5464,6 +5644,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "strata-codec"
+version = "0.6.0"
+source = "git+https://github.com/alpenlabs/strata-common?tag=v0.6.0#80bf497552e631886aaa3f9c3326c4098266a975"
+dependencies = [
+ "strata-codec-derive 0.6.0",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "strata-codec-derive"
 version = "0.1.0"
 source = "git+https://github.com/alpenlabs/strata-common?tag=v0.3.0-rc.2#c3698c0f26d8d3d16e56a478eb375e077d813775"
@@ -5476,6 +5665,15 @@ dependencies = [
 name = "strata-codec-derive"
 version = "0.1.0"
 source = "git+https://github.com/alpenlabs/strata-common?tag=v0.4.0#fc71f121d8990af0e56c2da436754b0b1fd304e0"
+dependencies = [
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "strata-codec-derive"
+version = "0.6.0"
+source = "git+https://github.com/alpenlabs/strata-common?tag=v0.6.0#80bf497552e631886aaa3f9c3326c4098266a975"
 dependencies = [
  "quote",
  "syn 2.0.119",
@@ -5541,6 +5739,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "strata-crypto"
+version = "0.6.0"
+source = "git+https://github.com/alpenlabs/strata-common?tag=v0.6.0#80bf497552e631886aaa3f9c3326c4098266a975"
+dependencies = [
+ "arbitrary",
+ "bitcoin",
+ "hex",
+ "musig2 0.1.2",
+ "secp256k1 0.29.1",
+ "serde",
+ "sha2 0.10.9",
+ "ssz 0.19.0",
+ "ssz_codegen 0.19.0",
+ "ssz_derive 0.19.0",
+ "ssz_primitives 0.19.0",
+ "ssz_types 0.19.0",
+ "strata-identifiers 0.6.0",
+ "thiserror 2.0.21",
+ "tree_hash 0.19.0",
+ "tree_hash_derive 0.19.0",
+ "zeroize",
+]
+
+[[package]]
 name = "strata-identifiers"
 version = "0.1.0"
 source = "git+https://github.com/alpenlabs/strata-common?tag=v0.3.0-rc.2#c3698c0f26d8d3d16e56a478eb375e077d813775"
@@ -5582,13 +5804,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "strata-identifiers"
+version = "0.6.0"
+source = "git+https://github.com/alpenlabs/strata-common?tag=v0.6.0#80bf497552e631886aaa3f9c3326c4098266a975"
+dependencies = [
+ "arbitrary",
+ "const-hex",
+ "hex",
+ "int-enum",
+ "serde",
+ "ssz 0.19.0",
+ "ssz_derive 0.19.0",
+ "ssz_primitives 0.19.0",
+ "ssz_types 0.19.0",
+ "strata-codec 0.6.0",
+ "thiserror 2.0.21",
+ "tree_hash 0.19.0",
+ "zeroize",
+]
+
+[[package]]
 name = "strata-l1-envelope-fmt"
 version = "0.1.0"
 source = "git+https://github.com/alpenlabs/strata-common?tag=v0.4.0#fc71f121d8990af0e56c2da436754b0b1fd304e0"
 dependencies = [
  "bitcoin",
  "strata-identifiers 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
- "strata-l1-txfmt",
+ "strata-l1-txfmt 0.1.0",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -5597,6 +5839,17 @@ dependencies = [
 name = "strata-l1-txfmt"
 version = "0.1.0"
 source = "git+https://github.com/alpenlabs/strata-common?tag=v0.4.0#fc71f121d8990af0e56c2da436754b0b1fd304e0"
+dependencies = [
+ "arbitrary",
+ "bitcoin",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "strata-l1-txfmt"
+version = "0.6.0"
+source = "git+https://github.com/alpenlabs/strata-common?tag=v0.6.0#80bf497552e631886aaa3f9c3326c4098266a975"
 dependencies = [
  "arbitrary",
  "bitcoin",
@@ -5639,6 +5892,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "strata-merkle"
+version = "0.6.0"
+source = "git+https://github.com/alpenlabs/strata-common?tag=v0.6.0#80bf497552e631886aaa3f9c3326c4098266a975"
+dependencies = [
+ "digest 0.10.7",
+ "serde",
+ "sha2 0.10.9",
+ "ssz 0.19.0",
+ "ssz_codegen 0.19.0",
+ "ssz_derive 0.19.0",
+ "ssz_primitives 0.19.0",
+ "ssz_types 0.19.0",
+ "strata-codec 0.6.0",
+ "thiserror 2.0.21",
+ "tree_hash 0.19.0",
+ "tree_hash_derive 0.19.0",
+]
+
+[[package]]
 name = "strata-mosaic-client-api"
 version = "0.1.0"
 source = "git+https://github.com/alpenlabs/strata-bridge.git?rev=7d8384d9e55643f2dce55f766dc6fac280f72fd9#7d8384d9e55643f2dce55f766dc6fac280f72fd9"
@@ -5654,6 +5926,14 @@ dependencies = [
 name = "strata-msg-fmt"
 version = "0.1.0"
 source = "git+https://github.com/alpenlabs/strata-common?tag=v0.4.0#fc71f121d8990af0e56c2da436754b0b1fd304e0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "strata-msg-fmt"
+version = "0.6.0"
+source = "git+https://github.com/alpenlabs/strata-common?tag=v0.6.0#80bf497552e631886aaa3f9c3326c4098266a975"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -5687,7 +5967,7 @@ dependencies = [
  "ssz_types 0.17.0",
  "strata-codec 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
  "strata-identifiers 0.1.0 (git+https://github.com/alpenlabs/strata-common?tag=v0.4.0)",
- "strata-msg-fmt",
+ "strata-msg-fmt 0.1.0",
  "thiserror 2.0.21",
  "tree_hash 0.17.0",
  "tree_hash_derive 0.17.0",
@@ -5886,7 +6166,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6384,6 +6664,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tree_hash"
+version = "0.19.0"
+source = "git+https://github.com/alpenlabs/ssz-gen?tag=v0.19.0#8d6b0e2694f43858dd039d36fb744dbb5f85f845"
+dependencies = [
+ "digest 0.10.7",
+ "sha2 0.10.9",
+ "smallvec",
+ "ssz 0.19.0",
+ "ssz_primitives 0.19.0",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "tree_hash_derive"
 version = "0.16.0"
 source = "git+https://github.com/alpenlabs/ssz-gen?tag=v0.16.0#a43cb62e88b22a4626dddc158bcd09b298c103e7"
@@ -6397,6 +6690,16 @@ dependencies = [
 name = "tree_hash_derive"
 version = "0.17.0"
 source = "git+https://github.com/alpenlabs/ssz-gen?tag=v0.17.0#9e33fe8a5cafea88058c0e28dd7ef8b6716352bf"
+dependencies = [
+ "darling",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "tree_hash_derive"
+version = "0.19.0"
+source = "git+https://github.com/alpenlabs/ssz-gen?tag=v0.19.0#8d6b0e2694f43858dd039d36fb744dbb5f85f845"
 dependencies = [
  "darling",
  "quote",
@@ -6681,7 +6984,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7081,6 +7384,14 @@ dependencies = [
 name = "zkaleido-logging"
 version = "0.1.0"
 source = "git+https://github.com/alpenlabs/zkaleido?tag=v0.4.0#675183920c830a30cc512874d5ec039e57d1a188"
+dependencies = [
+ "tracing",
+]
+
+[[package]]
+name = "zkaleido-logging"
+version = "0.1.0"
+source = "git+https://github.com/alpenlabs/zkaleido?tag=v0.6.0#77488007e83fa5b511627b1733be8ea2bd5928b6"
 dependencies = [
  "tracing",
 ]
