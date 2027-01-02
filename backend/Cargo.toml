@@ -41,7 +41,7 @@
     anyhow = { version = "1.0.104" }
     axum = { version = "0.8" }
     bitcoin = { version = "0.32.102", features = [ "serde" ] }
-    bitcoind-async-client = { version = "0.16.1", default-features = false, features = [
+    bitcoind-async-client = { version = "0.17.0", default-features = false, features = [
       "30_2", "raw_rpc",
     ] }
     hex = { version = "0.4" }
